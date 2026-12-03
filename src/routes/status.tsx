@@ -5,7 +5,7 @@ export const Route = createFileRoute("/status")({
   head: () => ({
     meta: [
       { title: "System status — DocSnap" },
-      { name: "description", content: "Current status of DocSnap services — app, cloud storage, authentication, payments, and OCR." },
+      { name: "description", content: "A manually maintained snapshot of DocSnap’s app, cloud storage, authentication, payments, and OCR." },
     ],
     links: [{ rel: "canonical", href: canonicalUrl("/status") }],
   }),
@@ -42,13 +42,13 @@ function Status() {
         <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">System status</h1>
         <p className="mt-2 text-gray-400">The services that power DocSnap</p>
         {/* Overall status */}
-        <div className="mt-10 flex items-center gap-4 rounded-xl border border-emerald-400/30 bg-emerald-400/5 p-5 sm:p-6">
-          <span className="relative flex h-3.5 w-3.5 shrink-0">
-            <span className="relative inline-flex h-3.5 w-3.5 rounded-full bg-emerald-400" />
+        <div className="mt-10 flex items-center gap-4 rounded-xl border border-amber-400/30 bg-amber-400/5 p-5 sm:p-6">
+          <span aria-hidden="true" className="relative flex h-3.5 w-3.5 shrink-0">
+            <span className="relative inline-flex h-3.5 w-3.5 rounded-full bg-amber-400" />
           </span>
           <div>
-            <p className="text-lg font-semibold text-emerald-300">No known service issues</p>
-            <p className="text-sm text-gray-400">Last manually verified: August 30, 2026</p>
+            <p className="text-lg font-semibold text-amber-200">Live status is not monitored here</p>
+            <p className="text-sm text-gray-400">Last manual check: <time dateTime="2026-08-30">August 30, 2026</time>. Current availability is unverified.</p>
           </div>
         </div>
         {/* Components */}
@@ -59,24 +59,23 @@ function Status() {
                 <p className="text-sm font-medium text-white">{component.name}</p>
                 <p className="mt-0.5 text-xs text-gray-500">{component.description}</p>
               </div>
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400/10 px-2.5 py-1 text-xs font-medium text-emerald-300">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                No known issues
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-gray-800 px-2.5 py-1 text-xs font-medium text-gray-200">
+                Not monitored
               </span>
             </div>
           ))}
         </div>
         {/* Subscribe */}
         <div className="mt-6 rounded-xl border border-gray-800 bg-gray-900/60 p-5 sm:p-6">
-          <h2 className="text-sm font-semibold text-white">Get status updates</h2>
+          <h2 className="text-sm font-semibold text-white">Ask about service status</h2>
           <p className="mt-1 text-sm text-gray-400">
-            We'll email you when something changes — no spam, unsubscribe anytime.
+            Email support to ask about an issue you’re experiencing.
           </p>
           <a
-            href="mailto:support@docsnapapp.com?subject=Subscribe%20to%20status%20updates&body=Please%20add%20me%20to%20the%20DocSnap%20status%20notification%20list."
+            href="mailto:support@docsnapapp.com?subject=DocSnap%20service%20status"
             className="mt-4 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500"
           >
-            Subscribe via email
+            Email support
           </a>
         </div>
         <p className="mt-8 text-xs text-gray-600">

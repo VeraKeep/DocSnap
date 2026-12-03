@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Link } from "@tanstack/react-router";
 import { SignInButton, SignUpButton, UserButton } from "@clerk/tanstack-start";
 import { trackEvent } from "../analytics";
@@ -24,6 +25,7 @@ interface LandingPageProps {
   showUpgradeBanner: boolean;
   onDismissUpgradeBanner: () => void;
   onOpenCamera: () => void;
+  openCameraButtonRef: Ref<HTMLButtonElement>;
   onChoosePhotos: () => void;
   onToggleMyScans: () => void;
   onCloseMyScans: () => void;
@@ -99,6 +101,7 @@ export function LandingPage({
   showUpgradeBanner,
   onDismissUpgradeBanner,
   onOpenCamera,
+  openCameraButtonRef,
   onChoosePhotos,
   onToggleMyScans,
   onCloseMyScans,
@@ -146,7 +149,7 @@ export function LandingPage({
               Turn paper into clean, searchable PDFs from your phone or computer. The core scanner works locally in your browser without an account; optional DocSnap modules help organize the records behind everyday life.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
-              <button onClick={onOpenCamera} className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-6 py-3.5 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:-translate-y-0.5 hover:bg-cyan-300">Open camera →</button>
+              <button ref={openCameraButtonRef} onClick={onOpenCamera} className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-6 py-3.5 text-sm font-extrabold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:-translate-y-0.5 hover:bg-cyan-300">Open camera →</button>
               <button onClick={onChoosePhotos} className="inline-flex items-center gap-2 rounded-xl border border-cyan-400/25 bg-slate-900/60 px-6 py-3.5 text-sm font-bold text-slate-100 transition hover:border-cyan-400/50 hover:bg-slate-800">Choose photos</button>
               <a href="#modules" className="inline-flex items-center rounded-xl px-4 py-3.5 text-sm font-semibold text-cyan-300 hover:text-cyan-200">Explore modules ↓</a><Link to="/resources" className="inline-flex items-center rounded-xl px-4 py-3.5 text-sm font-semibold text-slate-400 hover:text-cyan-200">Scanning guides →</Link>
             </div>

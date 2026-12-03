@@ -275,7 +275,7 @@ function ScanLanding() {
                 ),
                 title: "Download PDF",
                 description:
-                  "Get a clean, searchable PDF with selectable text via OCR. No watermarks, no limits — it's yours.",
+                  "Get a clean, searchable PDF with selectable text via OCR. Download it to your device with no watermark.",
               },
             ].map((item) => (
               <div
