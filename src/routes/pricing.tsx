@@ -18,7 +18,6 @@ interface Plan {
   badge?: string;
   /** Checkout URLs (from src/checkout.ts) for monthly/annual. Free has none. */
   checkout?: { monthly: string; annual: string };
-  button: "current" | "subscribe";
   features: string[];
 }
 
@@ -28,9 +27,9 @@ const PLANS: Plan[] = [
     price: { monthly: "$0", annual: "$0" },
     cadence: { monthly: "/forever", annual: "/forever" },
     description: "Simple, private scanning for everyone.",
-    button: "current",
     features: [
-      "Limited scans & uploads",
+      "Free local scanning and photo import without an account",
+      "Limited optional cloud storage with an account",
       "OCR text recognition & search",
       "Basic organization & search",
       "Download as PDF",
@@ -41,13 +40,11 @@ const PLANS: Plan[] = [
     name: "DocSnap Personal",
     price: { monthly: "$5.99", annual: "$59.99" },
     cadence: { monthly: "/month", annual: "/year" },
-    description: "Higher limits, AI organization, full search, and cloud storage.",
+    description: "AI organization, full search, and unlimited cloud storage.",
     badge: "Most Popular",
     checkout: { monthly: CHECKOUT_URLS.PERSONAL_MONTHLY, annual: CHECKOUT_URLS.PERSONAL_ANNUAL },
-    button: "subscribe",
     features: [
       "Everything in Free",
-      "Higher document limits",
       "OCR & AI document organization",
       "Full-text search",
       "PDF & export tools",
@@ -67,7 +64,6 @@ const PLANS: Plan[] = [
     description: "Everything in Personal, plus shared household storage and family organization.",
     badge: "Best Value",
     checkout: { monthly: CHECKOUT_URLS.FAMILY_MONTHLY, annual: CHECKOUT_URLS.FAMILY_ANNUAL },
-    button: "subscribe",
     features: [
       "Everything in Personal",
       "Shared household storage",
@@ -114,11 +110,12 @@ function PricingPage() {
         </p>
 
         {/* Monthly / Annual billing toggle */}
-        <div className="mt-8 inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-900/60 p-1">
+        <div role="group" aria-label="Billing period" className="mt-8 inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-900/60 p-1">
           {(["monthly", "annual"] as BillingCadence[]).map((cadence) => (
             <button
               key={cadence}
               type="button"
+              aria-pressed={billing === cadence}
               onClick={() => setBilling(cadence)}
               className={`rounded-full px-5 py-2 text-sm font-semibold capitalize transition-colors ${
                 billing === cadence ? "bg-indigo-600 text-white" : "text-gray-400 hover:text-gray-200"
@@ -154,16 +151,16 @@ function PricingPage() {
               <span className="text-sm text-gray-400">{plan.cadence[billing]}</span>
             </div>
 
-            {plan.button === "current" ? (
-              <span className="mt-5 inline-flex justify-center rounded-full border border-gray-700 px-5 py-3 text-sm font-semibold text-gray-400">
-                Current Plan
-              </span>
+            {!plan.checkout ? (
+              <Link to="/" className="mt-5 inline-flex justify-center rounded-full border border-gray-700 px-5 py-3 text-sm font-semibold hover:bg-gray-800">
+                Scan for free
+              </Link>
             ) : (
               <CheckoutLink
-                href={plan.checkout?.[billing] || "#"}
+                href={plan.checkout[billing]}
                 className="mt-5 inline-flex justify-center rounded-full bg-indigo-600 px-5 py-3 text-sm font-semibold hover:bg-indigo-500"
               >
-                Subscribe
+                Subscribe to {plan.name}
               </CheckoutLink>
             )}
 
@@ -214,8 +211,8 @@ function PricingPage() {
               </span>
               <h3 className="text-xl font-bold">All Access</h3>
               <p className="mt-2 text-sm text-gray-400">
-                The entire VeraKeep™ suite for one person. $19.99/mo — everything
-                in DocSnap Personal + all seven add-ons: ReceiptSnap, GarageSnap,
+                The entire VeraKeep™ suite for one person. Includes everything
+                in DocSnap Personal and all seven add-ons: ReceiptSnap, GarageSnap,
                 MeetingSnap, HomeSnap, ContractSnap, BillSnap, and BookSnap.
               </p>
 
@@ -353,7 +350,7 @@ function PricingPage() {
                         href={m.checkout[billing]}
                         className="inline-flex justify-center rounded-full bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500"
                       >
-                        Buy
+                        Buy {m.name}
                       </CheckoutLink>
                       <Link
                         to={m.route}

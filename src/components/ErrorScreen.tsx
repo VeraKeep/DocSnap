@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { logError } from "~/lib/errorLogger";
 
@@ -47,18 +47,24 @@ function classifyError(msg: string): ErrorCategory {
 interface ErrorScreenProps {
   errorMessage: string;
   onTryAgain: () => void;
+  onChoosePhotos?: () => void;
+  onBackToScanner?: () => void;
+  hasDraftPages?: boolean;
 }
 
-export function ErrorScreen({ errorMessage, onTryAgain }: ErrorScreenProps) {
+export function ErrorScreen({ errorMessage, onTryAgain, onChoosePhotos, onBackToScanner, hasDraftPages }: ErrorScreenProps) {
   const category = classifyError(errorMessage);
+  const recoveryRef = useRef<HTMLDivElement>(null);
+  const hasCameraRecovery = Boolean(onChoosePhotos && onBackToScanner);
 
   // Route errors through the shared in-app logger for visibility.
   useEffect(() => {
     logError(new Error(errorMessage), "scan-flow-error");
+    recoveryRef.current?.focus();
   }, [errorMessage]);
 
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center animate-fade-in">
+    <div ref={recoveryRef} tabIndex={-1} role="region" aria-label="Scan error" className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center animate-fade-in">
       {/* ── Permission denied ── */}
       {category === "permission" && (
         <>
@@ -77,7 +83,7 @@ export function ErrorScreen({ errorMessage, onTryAgain }: ErrorScreenProps) {
           </div>
           <h2 className="text-xl font-semibold">Camera access needed</h2>
           <p className="max-w-sm text-gray-400">
-            DocSnap needs camera access to scan documents. Your camera is used
+            DocSnap needs camera access to take a photo, but you can still import existing photos. Your camera is used
             entirely in your browser — images never leave your device.
           </p>
 
@@ -180,7 +186,7 @@ export function ErrorScreen({ errorMessage, onTryAgain }: ErrorScreenProps) {
           <h2 className="text-xl font-semibold">Browser not supported</h2>
           <p className="max-w-sm text-gray-400">
             Your browser doesn't support camera access. Try Chrome, Firefox, or
-            Safari — or use the "Choose from Photos" option to import images
+            Safari — or use the "Choose photos" option to import images
             instead.
           </p>
           <button
@@ -312,6 +318,16 @@ export function ErrorScreen({ errorMessage, onTryAgain }: ErrorScreenProps) {
             Try Again
           </button>
         </>
+      )}
+      {hasCameraRecovery && (
+        <div className="flex flex-col items-center gap-3 pb-6 sm:flex-row">
+          <button type="button" onClick={onChoosePhotos} className="rounded-full border border-indigo-400 px-6 py-3 text-sm font-semibold text-indigo-200 transition hover:bg-indigo-950">
+            Choose photos
+          </button>
+          <button type="button" onClick={onBackToScanner} className="rounded-full border border-gray-600 px-6 py-3 text-sm font-semibold text-gray-200 transition hover:bg-gray-800">
+            {hasDraftPages ? "Discard draft and return to scanner" : "Back to scanner"}
+          </button>
+        </div>
       )}
     </div>
   );

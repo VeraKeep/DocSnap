@@ -126,6 +126,8 @@ function Home() {
   const activeCornerRef = useRef<CornerName | null>(null);
   const capturedImageDataRef = useRef<ImageData | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const openCameraButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreScannerFocus = useRef(false);
   const upgradeBannerShownRef = useRef(false);
 
   // ── Filter names for shortcuts ──
@@ -227,6 +229,27 @@ function Home() {
     setOcrPagesForProcessing(null); capturedImageDataRef.current = null; setState("idle");
     setSuggestedName(null); setSuggestedKind(null); pendingPdfBlobRef.current = null;
   }, [resetPages]);
+
+  const backFromCameraError = useCallback(() => {
+    restoreScannerFocus.current = true;
+    stopCamera();
+    setErrorMessage("");
+    resetApp();
+  }, [resetApp, stopCamera]);
+
+  useEffect(() => {
+    if (state === "idle" && restoreScannerFocus.current) {
+      restoreScannerFocus.current = false;
+      openCameraButtonRef.current?.focus();
+    }
+  }, [state]);
+
+  const choosePhotosAfterCameraError = useCallback(() => {
+    trackEvent("choose-from-photos");
+    // Open synchronously from the button gesture; cancellation keeps recovery
+    // visible and choosing files uses the existing import (and keeps prior pages).
+    fileInputRef.current?.click();
+  }, []);
 
   const normalizedDocumentName = useCallback(() => {
     const trimmed = documentName.trim() || defaultDocumentName();
@@ -394,6 +417,9 @@ function Home() {
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files; if (!files?.length) return;
     const arr = Array.from(files);
+    e.target.value = ""; // Allow retrying the same photo after a failed import.
+    stopCamera();
+    setErrorMessage("");
     trackEvent("import-photo", { count: arr.length });
     setImportProgress({ current: 0, total: arr.length }); setState("processing");
     const newPages: PageEntry[] = [];
@@ -404,8 +430,8 @@ function Home() {
     addPages(rest); setCapturedImage(last.original); setProcessedImage(last.processed);
     setCurrentFilter(last.filter); setDisplayImage(null); setCropCorners(null); capturedImageDataRef.current = null;
     setRedactions([]); setRedactionMode(false); setShowRedactionUpgrade(false);
-    setState("preview"); e.target.value = "";
-  }, [addPages]);
+    setState("preview");
+  }, [addPages, stopCamera]);
 
   const downloadSavedDoc = useCallback((doc: { fileUrl: string }) => { window.open(doc.fileUrl, "_blank"); }, []);
 
@@ -469,7 +495,7 @@ function Home() {
       <canvas ref={canvasRef} className="hidden" />
       <input ref={fileInputRef} type="file" accept="image/*" multiple onChange={handleFileSelect} className="hidden" />
 
-      {state === "idle" && <LandingPage authLoaded={authLoaded} isSignedIn={isSignedIn ?? false} cloudConfigured={cloudConfigured} showMyScans={showMyScans} savedDocs={savedDocs} loadingDocs={loadingDocs} deletingDocId={deletingDocId} userEmail={user?.primaryEmailAddress?.emailAddress} userName={user?.fullName ?? undefined} docLimit={docLimit} isPro={isPro} upgradeUrl={upgradeUrl} showUpgradeBanner={showUpgradeBanner} onDismissUpgradeBanner={() => setShowUpgradeBanner(false)} onOpenCamera={startFreshScan} onChoosePhotos={startFreshPhotoImport} onToggleMyScans={() => setShowMyScans(true)} onCloseMyScans={() => setShowMyScans(false)} onDownloadDoc={downloadSavedDoc} onDeleteDoc={deleteScan} onCategoryChange={handleCategoryChange} />}
+      {state === "idle" && <LandingPage authLoaded={authLoaded} isSignedIn={isSignedIn ?? false} cloudConfigured={cloudConfigured} showMyScans={showMyScans} savedDocs={savedDocs} loadingDocs={loadingDocs} deletingDocId={deletingDocId} userEmail={user?.primaryEmailAddress?.emailAddress} userName={user?.fullName ?? undefined} docLimit={docLimit} isPro={isPro} upgradeUrl={upgradeUrl} showUpgradeBanner={showUpgradeBanner} onDismissUpgradeBanner={() => setShowUpgradeBanner(false)} onOpenCamera={startFreshScan} openCameraButtonRef={openCameraButtonRef} onChoosePhotos={startFreshPhotoImport} onToggleMyScans={() => setShowMyScans(true)} onCloseMyScans={() => setShowMyScans(false)} onDownloadDoc={downloadSavedDoc} onDeleteDoc={deleteScan} onCategoryChange={handleCategoryChange} />}
 
       {state === "active" && <CameraView videoRefCallback={attachVideo} showCaptureFlash={showCaptureFlash} savedPageCount={pages.length} onCapture={capture} isDesktop={isDesktop} />}
 
@@ -491,7 +517,15 @@ function Home() {
         <NameReviewScreen documentName={documentName} onDocumentNameChange={setDocumentName} suggestion={suggestedName} suggestionKind={suggestedKind} pageCount={ocrPagesForProcessing?.length ?? 1} onDownload={downloadNamedPdf} expiration={detectedExpiration ?? undefined} isPro={isPro} reminderDays={reminderDays} onReminderChange={handleReminderChange} reminderNotificationsBlocked={reminderNotificationsBlocked} upgradeUrl={upgradeUrl} />
       )}
 
-      {state === "error" && <ErrorScreen errorMessage={errorMessage} onTryAgain={() => { vibrate(12); setErrorMessage(""); startCamera(); }} />}
+      {state === "error" && (
+        <ErrorScreen
+          errorMessage={errorMessage}
+          onTryAgain={startCamera}
+          onChoosePhotos={cameraState === "error" ? choosePhotosAfterCameraError : undefined}
+          onBackToScanner={cameraState === "error" ? backFromCameraError : undefined}
+          hasDraftPages={pages.length > 0}
+        />
+      )}
 
       {showOnboarding && state === "idle" && <OnboardingModal onDismiss={() => setShowOnboarding(false)} />}
 

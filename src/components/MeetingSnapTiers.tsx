@@ -76,11 +76,12 @@ export function MeetingSnapTiers({ billing }: { billing?: BillingCadence }) {
 
       {!billing && (
         <div className="mt-5 flex justify-center">
-          <div className="inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-900/60 p-1">
+          <div role="group" aria-label="MeetingSnap billing period" className="inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-900/60 p-1">
             {(["monthly", "annual"] as BillingCadence[]).map((c) => (
               <button
                 key={c}
                 type="button"
+                aria-pressed={cadence === c}
                 onClick={() => setLocalBilling(c)}
                 className={`rounded-full px-5 py-2 text-sm font-semibold capitalize transition-colors ${
                   cadence === c ? "bg-indigo-600 text-white" : "text-gray-400 hover:text-gray-200"
@@ -124,7 +125,7 @@ export function MeetingSnapTiers({ billing }: { billing?: BillingCadence }) {
                   href={tier.href[cadence]}
                   className="inline-flex w-full justify-center rounded-full bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
                 >
-                  Add MeetingSnap · {tier.price[cadence]}
+                  Add MeetingSnap {tier.name} · {tier.price[cadence]}
                 </CheckoutLink>
               ) : (
                 <Link
