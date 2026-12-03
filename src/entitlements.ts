@@ -20,7 +20,8 @@
  * get, so this cannot be exploited to gain access without paying.
  */
 
-import { sql } from "./db";
+import { withBillingTransaction, type BillingQuery } from "./billingDb";
+import { checkoutStillEligible, lockBuyerEmail } from "./billingReceipts";
 import {
   setSubscriptionTier,
   setReceiptSnapAddon,
@@ -140,6 +141,16 @@ const PRICE_ENTITLEMENTS: Record<string, PriceEntitlement> = {
 
 export { PRICE_ENTITLEMENTS, PRICE_TIERS };
 
+export function entitlementForPrice(priceId: string | undefined): PriceEntitlement | undefined {
+  if (!priceId) return undefined;
+  if (RECEIPTSNAP_ADDON_PRODUCT_ID && priceId === RECEIPTSNAP_ADDON_PRODUCT_ID) return { kind: "receiptsnap" };
+  return Object.hasOwn(PRICE_ENTITLEMENTS, priceId) ? PRICE_ENTITLEMENTS[priceId] : undefined;
+}
+
+export function isKnownEntitlementPrice(priceId: string | undefined): priceId is string {
+  return Boolean(entitlementForPrice(priceId));
+}
+
 /** Outcome of applyEntitlementToUser. `unknown` = price couldn't be mapped. */
 export type GrantStatus = "granted" | "unknown";
 
@@ -153,53 +164,46 @@ export async function applyEntitlementToUser(
   clerkUserId: string,
   priceId: string | undefined,
   stripeCustomerId = "",
+  billingQuery?: BillingQuery,
 ): Promise<GrantStatus> {
-  // Legacy env-based ReceiptSnap add-on product fallback (kept for existing
-  // subscribers). When unset it gracefully no-ops so normal checkouts flow
-  // through the entitlement map below.
-  if (priceId && RECEIPTSNAP_ADDON_PRODUCT_ID && priceId === RECEIPTSNAP_ADDON_PRODUCT_ID) {
-    await setReceiptSnapAddon(clerkUserId, true);
-    return "granted";
-  }
-
-  const entitlement = priceId ? PRICE_ENTITLEMENTS[priceId] : undefined;
+  const entitlement = entitlementForPrice(priceId);
   if (!entitlement) return "unknown";
 
   switch (entitlement.kind) {
     case "docsnap": {
       const tier = priceTier(priceId);
-      await setSubscriptionTier(clerkUserId, tier, stripeCustomerId);
-      console.log(`[entitlements] Set DocSnap ${tier} for user ${clerkUserId}`);
+      await setSubscriptionTier(clerkUserId, tier, stripeCustomerId, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Set DocSnap ${tier} for user ${clerkUserId}`);
       break;
     }
     case "receiptsnap":
-      await setReceiptSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted ReceiptSnap add-on for user ${clerkUserId}`);
+      await setReceiptSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted ReceiptSnap add-on for user ${clerkUserId}`);
       break;
     case "garagesnap":
-      await setGarageSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted GarageSnap add-on for user ${clerkUserId}`);
+      await setGarageSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted GarageSnap add-on for user ${clerkUserId}`);
       break;
     case "billsnap":
-      await setBillSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted BillSnap add-on for user ${clerkUserId}`);
+      await setBillSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted BillSnap add-on for user ${clerkUserId}`);
       break;
     case "contractsnap":
-      await setContractSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted ContractSnap add-on for user ${clerkUserId}`);
+      await setContractSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted ContractSnap add-on for user ${clerkUserId}`);
       break;
     case "homesnap":
-      await setHomeSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted HomeSnap add-on for user ${clerkUserId}`);
+      await setHomeSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted HomeSnap add-on for user ${clerkUserId}`);
       break;
     case "booksnap":
-      await setBookSnapAddon(clerkUserId, true);
-      console.log(`[entitlements] Granted BookSnap add-on for user ${clerkUserId}`);
+      await setBookSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Granted BookSnap add-on for user ${clerkUserId}`);
       break;
     case "meetingsnap": {
       const meetingTier = entitlement.meetingTier ?? "free";
-      await setMeetingSubscriptionTier(clerkUserId, meetingTier as Parameters<typeof setMeetingSubscriptionTier>[1]);
-      console.log(`[entitlements] Set MeetingSnap ${meetingTier} for user ${clerkUserId}`);
+      if (meetingTier !== "free") await setMeetingSubscriptionTier(clerkUserId, meetingTier as Parameters<typeof setMeetingSubscriptionTier>[1], billingQuery);
+      if (!billingQuery) console.log(`[entitlements] Set MeetingSnap ${meetingTier} for user ${clerkUserId}`);
       break;
     }
     case "allaccess": {
@@ -207,15 +211,15 @@ export async function applyEntitlementToUser(
       // Family) plus the FULL seven-module suite: ReceiptSnap + GarageSnap +
       // MeetingSnap Personal + HomeSnap + ContractSnap + BillSnap + BookSnap.
       const tier = entitlement.bundleTier ?? "personal";
-      await setSubscriptionTier(clerkUserId, tier, stripeCustomerId);
-      await setReceiptSnapAddon(clerkUserId, true);
-      await setGarageSnapAddon(clerkUserId, true);
-      await setMeetingSubscriptionTier(clerkUserId, "personal");
-      await setHomeSnapAddon(clerkUserId, true);
-      await setContractSnapAddon(clerkUserId, true);
-      await setBillSnapAddon(clerkUserId, true);
-      await setBookSnapAddon(clerkUserId, true);
-      console.log(
+      await setSubscriptionTier(clerkUserId, tier, stripeCustomerId, billingQuery);
+      await setReceiptSnapAddon(clerkUserId, true, billingQuery);
+      await setGarageSnapAddon(clerkUserId, true, billingQuery);
+      await setMeetingSubscriptionTier(clerkUserId, "personal", billingQuery);
+      await setHomeSnapAddon(clerkUserId, true, billingQuery);
+      await setContractSnapAddon(clerkUserId, true, billingQuery);
+      await setBillSnapAddon(clerkUserId, true, billingQuery);
+      await setBookSnapAddon(clerkUserId, true, billingQuery);
+      if (!billingQuery) console.log(
         `[entitlements] Granted VeraKeep All Access (${tier}) to user ${clerkUserId}: DocSnap ${tier} + all seven modules`,
       );
       break;
@@ -245,60 +249,58 @@ export interface PendingEntitlement {
  *  Idempotent per checkout session (a unique key) so Stripe webhook retries
  *  never double-queue. FAILS CLOSED: deduped and never grants by itself. */
 export async function enqueuePendingEntitlement(
-  pending: PendingEntitlement,
+  pending: PendingEntitlement & { checkoutSessionId: string; priceId: string },
+  query: BillingQuery,
 ): Promise<void> {
-  try {
-    const session = pending.checkoutSessionId ?? null;
-    await sql`
-      INSERT INTO pending_entitlements (email, price_id, stripe_customer_id, checkout_session_id)
-      VALUES (${pending.email}, ${pending.priceId ?? null}, ${pending.stripeCustomerId ?? null}, ${session})
-      ON CONFLICT (checkout_session_id) DO NOTHING
-    `;
-  } catch (err) {
-    console.error("[entitlements] Failed to enqueue pending entitlement:", err);
-  }
+  await query`
+    INSERT INTO pending_entitlements (email, price_id, stripe_customer_id, checkout_session_id)
+    VALUES (${pending.email}, ${pending.priceId}, ${pending.stripeCustomerId || null}, ${pending.checkoutSessionId})
+    ON CONFLICT (checkout_session_id) DO NOTHING
+  `;
 }
 
-/**
- * Grant every un-reconciled pending purchase bought with this email onto the
- * now-known `clerkUserId`. Called when the user completes sign-in (upsertUser).
- * FAILS CLOSED: an unknown price in a pending row grants nothing but is still
- * marked reconciled (so it doesn't retry forever); each known price grants
- * exactly what it paid for.
+/** API callers supply their transaction so a failed grant never marks the
+ * purchase settled. Sign-in remains best effort, but uses the same strict,
+ * atomic implementation; an outage leaves all pending purchases retryable.
  */
 export async function reconcilePendingEntitlements(
   email: string,
   clerkUserId: string,
+  billingQuery?: BillingQuery,
 ): Promise<number> {
-  let count = 0;
-  try {
-    const rows = (await sql`
-      SELECT id, price_id, stripe_customer_id
+  const reconcile = async (query: BillingQuery): Promise<number> => {
+    await lockBuyerEmail(query, email);
+    const rows = (await query`
+      SELECT id, price_id, stripe_customer_id, checkout_session_id
       FROM pending_entitlements
       WHERE email = ${email} AND reconciled_at IS NULL
-      ORDER BY created_at ASC
-    `) as { id: number; price_id: string | null; stripe_customer_id: string | null }[];
+      ORDER BY created_at ASC, id ASC
+      FOR UPDATE
+    `) as { id: number; price_id: string | null; stripe_customer_id: string | null; checkout_session_id: string | null }[];
 
+    let count = 0;
     for (const row of rows) {
-      const status = await applyEntitlementToUser(
-        clerkUserId,
-        row.price_id ?? undefined,
-        row.stripe_customer_id ?? "",
-      );
-      if (status === "unknown") {
-        console.warn(
-          `[entitlements] Pending purchase (id ${row.id}, price ${row.price_id ?? "(none)"}) has no known entitlement — marked reconciled without granting`,
+      if (await checkoutStillEligible(query, row.checkout_session_id)) {
+        const status = await applyEntitlementToUser(
+          clerkUserId, row.price_id ?? undefined, row.stripe_customer_id ?? "", query,
         );
+        if (status === "granted") count++;
       }
-      await sql`
+      // Unknown or superseded purchases are deliberate no-ops.
+      await query`
         UPDATE pending_entitlements
         SET reconciled_at = NOW(), reconciled_for = ${clerkUserId}
-        WHERE id = ${row.id}
+        WHERE id = ${row.id} AND reconciled_at IS NULL
       `;
-      count++;
     }
-  } catch (err) {
-    console.error("[entitlements] Failed to reconcile pending entitlements:", err);
+    return count;
+  };
+  if (billingQuery) return reconcile(billingQuery);
+  if (!process.env.DATABASE_URL) return 0;
+  try {
+    return await withBillingTransaction(reconcile);
+  } catch {
+    console.error("[entitlements] Pending grant reconciliation failed; purchases remain pending");
+    return 0;
   }
-  return count;
 }
