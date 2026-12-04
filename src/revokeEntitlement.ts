@@ -27,7 +27,8 @@ import {
   setBookSnapAddon,
   setMeetingSubscriptionTier,
 } from "./subscription";
-import { PRICE_ENTITLEMENTS } from "./entitlements";
+import { entitlementForPrice } from "./entitlements";
+import type { BillingQuery } from "./billingDb";
 
 /** Read the first line item's price id off a Subscription-shaped object (or
  *  its default_price) for demotion routing. Returns undefined if absent. */
@@ -49,61 +50,62 @@ export function subscriptionPriceId(subscription: {
 export async function revokeSubscriptionEntitlement(
   clerkUserId: string,
   subscription: Parameters<typeof subscriptionPriceId>[0],
+  billingQuery?: BillingQuery,
 ): Promise<void> {
   const priceId = subscriptionPriceId(subscription);
-  const entitlement = priceId ? PRICE_ENTITLEMENTS[priceId] : undefined;
+  const entitlement = entitlementForPrice(priceId);
   if (!entitlement) {
-    await setFreeSubscription(clerkUserId);
-    console.log(
+    await setFreeSubscription(clerkUserId, billingQuery);
+    if (!billingQuery) console.log(
       `[stripe-webhook] Unknown/absent price (${priceId ?? "(none)"}) — demoted DocSnap to free for user ${clerkUserId}`,
     );
     return;
   }
   switch (entitlement.kind) {
     case "docsnap":
-      await setFreeSubscription(clerkUserId);
-      console.log(`[stripe-webhook] DocSnap subscription ended — set free for user ${clerkUserId}`);
+      await setFreeSubscription(clerkUserId, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] DocSnap subscription ended — set free for user ${clerkUserId}`);
       break;
     case "receiptsnap":
-      await setReceiptSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] ReceiptSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setReceiptSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] ReceiptSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "garagesnap":
-      await setGarageSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] GarageSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setGarageSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] GarageSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "billsnap":
-      await setBillSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] BillSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setBillSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] BillSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "contractsnap":
-      await setContractSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] ContractSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setContractSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] ContractSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "homesnap":
-      await setHomeSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] HomeSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setHomeSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] HomeSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "booksnap":
-      await setBookSnapAddon(clerkUserId, false);
-      console.log(`[stripe-webhook] BookSnap subscription ended — revoked add-on for user ${clerkUserId}`);
+      await setBookSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] BookSnap subscription ended — revoked add-on for user ${clerkUserId}`);
       break;
     case "meetingsnap":
-      await setMeetingSubscriptionTier(clerkUserId, "free");
-      console.log(`[stripe-webhook] MeetingSnap subscription ended — set free for user ${clerkUserId}`);
+      await setMeetingSubscriptionTier(clerkUserId, "free", billingQuery);
+      if (!billingQuery) console.log(`[stripe-webhook] MeetingSnap subscription ended — set free for user ${clerkUserId}`);
       break;
     case "allaccess":
       // VeraKeep All Access ended — revoke exactly what the bundle granted:
       // DocSnap tier + all seven module add-ons.
-      await setFreeSubscription(clerkUserId);
-      await setReceiptSnapAddon(clerkUserId, false);
-      await setGarageSnapAddon(clerkUserId, false);
-      await setMeetingSubscriptionTier(clerkUserId, "free");
-      await setHomeSnapAddon(clerkUserId, false);
-      await setContractSnapAddon(clerkUserId, false);
-      await setBillSnapAddon(clerkUserId, false);
-      await setBookSnapAddon(clerkUserId, false);
-      console.log(
+      await setFreeSubscription(clerkUserId, billingQuery);
+      await setReceiptSnapAddon(clerkUserId, false, billingQuery);
+      await setGarageSnapAddon(clerkUserId, false, billingQuery);
+      await setMeetingSubscriptionTier(clerkUserId, "free", billingQuery);
+      await setHomeSnapAddon(clerkUserId, false, billingQuery);
+      await setContractSnapAddon(clerkUserId, false, billingQuery);
+      await setBillSnapAddon(clerkUserId, false, billingQuery);
+      await setBookSnapAddon(clerkUserId, false, billingQuery);
+      if (!billingQuery) console.log(
         `[stripe-webhook] VeraKeep All Access ended — revoked DocSnap + all seven modules (ReceiptSnap, GarageSnap, MeetingSnap, HomeSnap, ContractSnap, BillSnap, BookSnap) for user ${clerkUserId}`,
       );
       break;

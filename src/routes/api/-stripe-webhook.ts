@@ -1,257 +1,187 @@
-/**
- * Stripe webhook endpoint.
- *
- * Receives Stripe events, verifies the signature, and updates user
- * subscription state in the database.
- *
- * POST /api/stripe-webhook
- *
- * Required env vars:
- *   - STRIPE_WEBHOOK_SECRET: signing secret from Stripe dashboard
- *   - DATABASE_URL: Neon Postgres connection string
+/** Signed Stripe payments and subscription notifications. Apply changes and
+ * record completion together, so Stripe can retry transient failures safely.
  */
-
 import Stripe from "stripe";
-import { sql } from "../../db";
+import { withBillingTransaction, type BillingQuery, type BillingTransaction } from "../../billingDb";
 import {
-  findUserByEmail,
-  findUserByStripeCustomerId,
-} from "../../subscription";
+  claimCheckout, claimEvent, lockBuyerEmail, recordLifecycle, subscriptionPermitsCheckout,
+} from "../../billingReceipts";
+import { findUserByEmail, findUserByStripeCustomerId } from "../../subscription";
 import {
-  applyEntitlementToUser,
-  enqueuePendingEntitlement,
-  reconcilePendingEntitlements,
+  applyEntitlementToUser, enqueuePendingEntitlement, isKnownEntitlementPrice, reconcilePendingEntitlements,
 } from "../../entitlements";
-// Revoke/cancel routing lives in the shared module so the cancellation
-// verify script drives the same production code path.
-import {
-  revokeSubscriptionEntitlement,
-} from "../../revokeEntitlement";
+import { revokeSubscriptionEntitlement, subscriptionPriceId } from "../../revokeEntitlement";
 
 export { revokeSubscriptionEntitlement };
 
-const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
+const json = (status: number, body: object): Response =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-export async function POST(request: Request) {
-  // If Stripe is not configured, return a clear 501.
-  if (!webhookSecret) {
-    console.warn("[stripe-webhook] STRIPE_WEBHOOK_SECRET not set");
-    return new Response(
-      JSON.stringify({ error: "Stripe webhook not configured" }),
-      { status: 501, headers: { "Content-Type": "application/json" } },
-    );
-  }
+type GetPrice = (session: Stripe.Checkout.Session) => Promise<string | undefined>;
+interface WebhookOptions {
+  signingSecret: string | undefined;
+  transaction: BillingTransaction;
+  getCheckoutPriceId: GetPrice;
+}
 
-  let rawBody: string;
-  try {
-    rawBody = await request.text();
-  } catch {
-    return new Response(
-      JSON.stringify({ error: "Failed to read request body" }),
-      { status: 400, headers: { "Content-Type": "application/json" } },
-    );
-  }
+function objectId(value: string | { id: string } | null | undefined): string | null {
+  return typeof value === "string" ? value || null : value?.id || null;
+}
 
-  const signature = request.headers.get("stripe-signature") ?? "";
+type Outcome = "ignored" | "duplicate" | "unpaid" | "manual-review" | "stale" | "granted" | "queued" | "revoked";
+interface CheckoutResult { outcome: Outcome; reconcile?: { email: string; clerkUserId: string } }
 
-  // Verify the event signature.
-  let event: Stripe.Event;
-  try {
-    const stripe = new Stripe("sk_unused", { apiVersion: "2025-06-30.basil" as any });
-    event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret);
-  } catch (err) {
-    console.error("[stripe-webhook] Signature verification failed:", err);
-    return new Response(
-      JSON.stringify({ error: "Invalid signature" }),
-      { status: 400, headers: { "Content-Type": "application/json" } },
-    );
-  }
+export function createStripeWebhook(deps: WebhookOptions) {
+  return async (request: Request): Promise<Response> => {
+    if (!deps.signingSecret) return json(501, { error: "Stripe webhook not configured" });
+    let rawBody: string;
+    try {
+      rawBody = await request.text();
+    } catch {
+      return json(400, { error: "Failed to read request body" });
+    }
 
-  // Log the event to webhook_events table (best-effort).
-  logEvent(event).catch((err) =>
-    console.error("[stripe-webhook] Failed to log event:", err),
-  );
+    let event: Stripe.Event;
+    try {
+      const stripe = new Stripe("signature-verification-only");
+      event = await stripe.webhooks.constructEventAsync(rawBody, request.headers.get("stripe-signature") ?? "", deps.signingSecret);
+    } catch {
+      // Stripe exceptions can include the raw body; do not log them.
+      console.warn("[stripe-webhook] Signature verification failed");
+      return json(400, { error: "Invalid signature" });
+    }
 
-  // Dispatch based on event type.
-  try {
-    switch (event.type) {
-      case "checkout.session.completed":
-        await handleCheckoutCompleted(event.data.object);
-        break;
-
-      case "customer.subscription.deleted":
-        await handleSubscriptionDeleted(event.data.object);
-        break;
-
-      case "customer.subscription.updated": {
-        // If status is no longer active (past_due, unpaid, canceled), revoke
-        // the entitlement this subscription paid for (module or DocSnap tier).
-        const sub = event.data.object as Stripe.Subscription;
-        if (sub.status !== "active" && sub.status !== "trialing") {
-          const clerkUserId = sub.metadata?.clerk_user_id;
-          if (clerkUserId) {
-            await revokeSubscriptionEntitlement(clerkUserId, sub);
+    try {
+      let outcome: Outcome;
+      switch (event.type) {
+        case "checkout.session.completed":
+        case "checkout.session.async_payment_succeeded": {
+          const session = event.data.object;
+          if (session.payment_status !== "paid" && session.payment_status !== "no_payment_required") {
+            outcome = "unpaid";
+            break;
           }
+
+          const result = await prepareAndProcessCheckout(event, session, deps);
+          outcome = result.outcome;
+          // Reconcile older purchases in a separate transaction: their locks
+          // need not be held while committing this Checkout's direct grant.
+          // The signed event can retry this step even if the grant is done.
+          if (result.reconcile) {
+            const { email, clerkUserId } = result.reconcile;
+            await deps.transaction((query) => reconcilePendingEntitlements(email, clerkUserId, query));
+          }
+          break;
         }
-        break;
+        case "checkout.session.async_payment_failed":
+          outcome = "unpaid";
+          break;
+        case "customer.subscription.deleted":
+        case "customer.subscription.updated":
+          outcome = await deps.transaction(async (query) => {
+            if (!await claimEvent(query, event.id, event.type, event.created)) return "duplicate";
+            return processSubscription(query, event);
+          });
+          break;
+        default:
+          outcome = "ignored";
       }
 
-      default:
-        // Ignore other events silently.
-        break;
+      if (outcome === "manual-review") {
+        console.warn("[stripe-webhook] Payment notification needs review", { eventId: event.id, type: event.type });
+      }
+      return json(200, { received: true, outcome });
+    } catch {
+      // Intentionally leave sensitive payloads, account IDs, and errors out of
+      // logs. The Stripe event ID is enough to trace the failed delivery.
+      console.error("[stripe-webhook] Retryable processing failure", { eventId: event.id, type: event.type });
+      return json(503, { received: false, error: "Billing processing temporarily unavailable" });
     }
-  } catch (err) {
-    console.error("[stripe-webhook] Error handling event:", err);
-    // Still return 200 to Stripe so it doesn't retry indefinitely.
-  }
+  };
+}
 
-  return new Response(JSON.stringify({ received: true }), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
+export async function POST(request: Request): Promise<Response> {
+  return createStripeWebhook({
+    signingSecret: process.env.STRIPE_WEBHOOK_SECRET,
+    transaction: withBillingTransaction,
+    getCheckoutPriceId,
+  })(request);
+}
+
+async function prepareAndProcessCheckout(
+  event: { id: string; type: string; created: number },
+  session: Stripe.Checkout.Session,
+  deps: WebhookOptions,
+): Promise<CheckoutResult> {
+  const email = session.customer_details?.email ?? session.customer_email ?? null;
+  const clientRef = session.client_reference_id;
+  const directlyIdentified = clientRef && /^user_[A-Za-z0-9_]+$/.test(clientRef) ? clientRef : null;
+  if (!session.id || (!directlyIdentified && !email)) return { outcome: "manual-review" };
+
+  const price = session.metadata?.price_id || session.line_items?.data?.[0]?.price?.id
+    || await deps.getCheckoutPriceId(session);
+  if (!isKnownEntitlementPrice(price)) return { outcome: "manual-review" };
+
+  const subscriptionId = objectId(session.subscription);
+  const stripeCustomerId = objectId(session.customer);
+  return deps.transaction<CheckoutResult>(async (query) => {
+    // Serialize a buyer's signed checkout with the same email's sign-in queue.
+    if (email) await lockBuyerEmail(query, email);
+    const emailUser = email ? await findUserByEmail(email, query) : null;
+    const clerkUserId = directlyIdentified ?? emailUser;
+    // A different billing email is valid on a signed-in checkout, but must
+    // not cause unrelated older anonymous purchases to move to that account.
+    const reconcile = email && emailUser && clerkUserId === emailUser ? { email, clerkUserId } : undefined;
+
+    if (!await claimEvent(query, event.id, event.type, event.created)) return { outcome: "duplicate", reconcile };
+    if (!await subscriptionPermitsCheckout(query, subscriptionId, event.created)) return { outcome: "stale" };
+    if (!await claimCheckout(query, session.id, subscriptionId, event.created)) return { outcome: "duplicate", reconcile };
+    if (subscriptionId) await recordLifecycle(query, subscriptionId, event.created, "active");
+
+    if (clerkUserId) {
+      await applyEntitlementToUser(clerkUserId, price, stripeCustomerId ?? "", query);
+      return { outcome: "granted", reconcile };
+    }
+    if (!email) throw new Error("Missing buyer identity");
+    await enqueuePendingEntitlement({ email, priceId: price, stripeCustomerId: stripeCustomerId ?? undefined, checkoutSessionId: session.id }, query);
+    return { outcome: "queued" };
   });
 }
 
-/**
- * Handle checkout.session.completed — the user paid.
- *
- * Identity is resolved in this priority order (most → least reliable):
- *   1. `client_reference_id` — the Clerk user id our Buy buttons stamp onto
- *      the payment link when the buyer is signed in. This ties the grant to
- *      EXACTLY the Clerk user who initiated checkout, even if they pay with a
- *      different billing email. This is the fix for the "paid-but-not-granted"
- *      bug in its signed-in form.
- *   2. The checkout email (legacy path) — the Clerk user whose `users` record
- *      holds that email, if any.
- * When neither resolves to a user (an anonymous buyer), the purchase is NOT
- * dropped: it is recorded in the pending-entitlement queue keyed by the buying
- * email, and granted automatically the moment that email completes sign-in
- * (reconciled from `upsertUser`). A paying customer is therefore never
- * silently un-granted.
- */
-async function handleCheckoutCompleted(
-  session: Stripe.Checkout.Session,
-): Promise<void> {
-  const customerEmail = session.customer_details?.email ?? null;
-  const stripeCustomerId =
-    typeof session.customer === "string" ? session.customer : session.customer?.id;
-  const checkoutSessionId = session.id ?? null;
+async function processSubscription(
+  query: BillingQuery,
+  event: Stripe.CustomerSubscriptionDeletedEvent | Stripe.CustomerSubscriptionUpdatedEvent,
+): Promise<Outcome> {
+  const subscription = event.data.object;
+  const customerId = objectId(subscription.customer);
+  if (!subscription.id) return "manual-review";
+  const lifecycle = event.type === "customer.subscription.deleted" || subscription.status === "canceled"
+    ? "ended"
+    : subscription.status === "active" || subscription.status === "trialing"
+      ? "active"
+      : "blocked";
 
-  // Payment links may provide price_id in metadata; otherwise read the first
-  // line item from the session object (no Stripe API call needed).
-  const priceId = session.metadata?.price_id ?? await getCheckoutPriceId(session);
-
-  // ── 1. Resolve the Clerk user, preferring the explicit client_reference_id ──
-  let clerkUserId: string | null = null;
-  const clientRef = session.client_reference_id;
-  if (clientRef && /^user_/.test(clientRef)) {
-    // Our Buy buttons stamp this when the buyer is signed in. A light format
-    // check (`user_…`, Clerk's id shape) keeps scripted junk from creating
-    // orphan rows, while still granting on real, paid checkouts.
-    clerkUserId = clientRef;
-  } else if (customerEmail) {
-    clerkUserId = await findUserByEmail(customerEmail);
-  }
-
-  // ── 2. Known user → grant immediately + settle any older anonymous buys ──
-  if (clerkUserId) {
-    const status = await applyEntitlementToUser(clerkUserId, priceId, stripeCustomerId ?? "");
-    if (status === "unknown") {
-      // FAIL CLOSED: unknown / unlisted price grants nothing, just logs.
-      console.warn(
-        `[stripe-webhook] Unknown price ${priceId ?? "(none)"} — no entitlement granted (user ${clerkUserId})`,
-      );
-    }
-
-    // Also grant any earlier ANONYMOUS purchases made with this same email
-    // (e.g. they paid for a module, then signed in and bought more).
-    if (customerEmail) {
-      const settled = await reconcilePendingEntitlements(customerEmail, clerkUserId);
-      if (settled > 0) {
-        console.log(
-          `[stripe-webhook] Reconciled ${settled} pending purchase(s) for email ${customerEmail} onto user ${clerkUserId}`,
-        );
-      }
-    }
-    return;
-  }
-
-  // ── 3. Can't identify the user yet — hold the purchase, don't drop it ──
-  if (customerEmail) {
-    await enqueuePendingEntitlement({
-      email: customerEmail,
-      priceId,
-      stripeCustomerId: stripeCustomerId ?? "",
-      checkoutSessionId: checkoutSessionId ?? undefined,
-    });
-    console.warn(
-      `[stripe-webhook] No Clerk user for email ${customerEmail} — recorded a pending entitlement (` +
-        `${priceId ?? "unknown price"}). It will be granted automatically when a user signs in with this email.`,
-    );
-    return;
-  }
-
-  console.warn(
-    "[stripe-webhook] Checkout with no identifiable buyer (no client_reference_id and no email) — nothing to grant or queue",
-  );
+  if (!await recordLifecycle(query, subscription.id, event.created, lifecycle)) return "stale";
+  // Preserve the existing behavior: an active/trialing status update does not
+  // invent an entitlement. Only verified checkout payment may grant access.
+  if (lifecycle === "active") return "ignored";
+  const metadataUser = subscription.metadata?.clerk_user_id;
+  const clerkUserId = metadataUser && /^user_[A-Za-z0-9_]+$/.test(metadataUser) ? metadataUser :
+    customerId ? await findUserByStripeCustomerId(customerId, query) : null;
+  if (!clerkUserId) return "manual-review";
+  // Unknown subscription products must not demote an unrelated DocSnap tier.
+  if (!isKnownEntitlementPrice(subscriptionPriceId(subscription))) return "manual-review";
+  await revokeSubscriptionEntitlement(clerkUserId, subscription, query);
+  return "revoked";
 }
 
-/**
- * Handle customer.subscription.deleted — subscription ended.
- * Look up the user by Stripe customer ID and demote to free.
+/** A successful lookup with no matching line item is deliberate review.
+ * Configuration/network/Stripe API failures throw and remain retryable.
  */
-async function handleSubscriptionDeleted(
-  subscription: Stripe.Subscription,
-): Promise<void> {
-  const stripeCustomerId =
-    typeof subscription.customer === "string"
-      ? subscription.customer
-      : subscription.customer?.id;
-
-  if (!stripeCustomerId) {
-    console.warn("[stripe-webhook] No customer ID on deleted subscription");
-    return;
-  }
-
-  const clerkUserId = await findUserByStripeCustomerId(stripeCustomerId);
-  if (!clerkUserId) {
-    console.warn(
-      `[stripe-webhook] No user found for Stripe customer: ${stripeCustomerId}`,
-    );
-    return;
-  }
-
-  // Demote ONLY the entitlement this subscription paid for (DocSnap tier, a
-  // module add-on flag, or the MeetingSnap tier).
-  await revokeSubscriptionEntitlement(clerkUserId, subscription);
-}
-
-/** Read the first line item's price id off a Subscription object (or its
- *  default_price) for demotion routing. Returns undefined if absent. */
 async function getCheckoutPriceId(session: Stripe.Checkout.Session): Promise<string | undefined> {
-  const embedded = session.line_items?.data?.[0]?.price?.id;
-  if (embedded) return embedded;
-  if (!session.id || !process.env.STRIPE_SECRET_KEY) return undefined;
-  try {
-    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: "2025-06-30.basil" as any });
-    const items = await stripe.checkout.sessions.listLineItems(session.id, { limit: 1 });
-    return items.data[0]?.price?.id;
-  } catch (err) {
-    console.error("[stripe-webhook] Failed to read checkout line items:", err);
-    return undefined;
-  }
-}
-
-/**
- * Log a webhook event to the database (best-effort, non-blocking).
- */
-async function logEvent(event: Stripe.Event): Promise<void> {
-  try {
-    await sql`
-      INSERT INTO webhook_events (stripe_event_id, event_type, payload)
-      VALUES (${event.id}, ${event.type}, ${JSON.stringify(event)})
-      ON CONFLICT (stripe_event_id) DO NOTHING
-    `;
-  } catch (err) {
-    console.error("[stripe-webhook] Failed to log event:", err);
-  }
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key) throw new Error("Stripe checkout lookup is not configured");
+  const stripe = new Stripe(key, { apiVersion: "2025-06-30.basil" as Stripe.StripeConfig["apiVersion"], timeout: 5_000, maxNetworkRetries: 0 });
+  const items = await stripe.checkout.sessions.listLineItems(session.id, { limit: 1 });
+  return items.data[0]?.price?.id;
 }

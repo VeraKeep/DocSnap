@@ -4,6 +4,7 @@
 
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "./db";
+import type { BillingQuery } from "./billingDb";
 import { getVerifiedUserId } from "./serverAuth";
 import { reconcilePendingEntitlements } from "./entitlements";
 
@@ -55,7 +56,10 @@ export async function upsertUser(clerkUserId: string, email: string): Promise<vo
       INSERT INTO users (clerk_user_id, email) VALUES (${clerkUserId}, ${email})
       ON CONFLICT (clerk_user_id) DO UPDATE SET email = ${email}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to upsert user:", err); }
+  } catch (err) {
+    console.error("[subscription] Failed to upsert user:", err);
+    return;
+  }
 
   // The user is now identifiable by their email. Grant any Stripe purchases
   // they made ANONYMOUSLY with this email before signing in (the "paid but not
@@ -77,37 +81,42 @@ export async function upsertUser(clerkUserId: string, email: string): Promise<vo
  *  first sign-in sync), rather than silently no-op'ing on a missing row. */
 export async function setSubscriptionTier(
   clerkUserId: string, tier: Exclude<Tier, "free">, stripeCustomerId: string,
+  billingQuery?: BillingQuery,
 ): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, subscription_status, stripe_customer_id)
-      VALUES (${clerkUserId}, ${tier}, ${stripeCustomerId})
+      VALUES (${clerkUserId}, ${tier}, ${stripeCustomerId || null})
       ON CONFLICT (clerk_user_id) DO UPDATE SET
         subscription_status = ${tier},
-        stripe_customer_id = COALESCE(${stripeCustomerId}, users.stripe_customer_id),
+        stripe_customer_id = COALESCE(${stripeCustomerId || null}, users.stripe_customer_id),
         updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set subscription tier:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set subscription tier:", err); }
 }
 
-export async function setFreeSubscription(clerkUserId: string): Promise<void> {
+export async function setFreeSubscription(clerkUserId: string, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`UPDATE users SET subscription_status = 'free', updated_at = NOW() WHERE clerk_user_id = ${clerkUserId}`;
-  } catch (err) { console.error("[subscription] Failed to set free subscription:", err); }
+    await query`UPDATE users SET subscription_status = 'free', updated_at = NOW() WHERE clerk_user_id = ${clerkUserId}`;
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set free subscription:", err); }
 }
 
-export async function findUserByStripeCustomerId(stripeCustomerId: string): Promise<string | null> {
+export async function findUserByStripeCustomerId(stripeCustomerId: string, billingQuery?: BillingQuery): Promise<string | null> {
+  const query = billingQuery ?? sql;
   try {
-    const rows = await sql`SELECT clerk_user_id FROM users WHERE stripe_customer_id = ${stripeCustomerId} LIMIT 1`;
+    const rows = await query`SELECT clerk_user_id FROM users WHERE stripe_customer_id = ${stripeCustomerId} LIMIT 1`;
     return (rows[0] as { clerk_user_id: string } | undefined)?.clerk_user_id ?? null;
-  } catch (err) { console.error("[subscription] Failed to find user by stripe ID:", err); return null; }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to find user by stripe ID:", err); return null; }
 }
 
-export async function findUserByEmail(email: string): Promise<string | null> {
+export async function findUserByEmail(email: string, billingQuery?: BillingQuery): Promise<string | null> {
+  const query = billingQuery ?? sql;
   try {
-    const rows = await sql`SELECT clerk_user_id FROM users WHERE email = ${email} LIMIT 1`;
+    const rows = await query`SELECT clerk_user_id FROM users WHERE email = ${email} LIMIT 1`;
     return (rows[0] as { clerk_user_id: string } | undefined)?.clerk_user_id ?? null;
-  } catch (err) { console.error("[subscription] Failed to find user by email:", err); return null; }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to find user by email:", err); return null; }
 }
 
 /**
@@ -148,14 +157,15 @@ export async function hasReceiptSnapAddon(clerkUserId: string): Promise<boolean>
 }
 
 /** Grant or revoke the ReceiptSnap add-on entitlement (admin/webhook use). */
-export async function setReceiptSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setReceiptSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_receiptsnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_receiptsnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set ReceiptSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set ReceiptSnap add-on:", err); }
 }
 
 /**
@@ -184,14 +194,15 @@ export async function hasGarageSnapAddon(clerkUserId: string): Promise<boolean> 
   }
 }
 /** Grant or revoke the GarageSnap add-on entitlement (webhook/admin use). */
-export async function setGarageSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setGarageSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_garagesnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_garagesnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set GarageSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set GarageSnap add-on:", err); }
 }
 
 /**
@@ -220,14 +231,15 @@ export async function hasHomeSnapAddon(clerkUserId: string): Promise<boolean> {
   }
 }
 /** Grant or revoke the HomeSnap add-on entitlement (webhook/admin use). */
-export async function setHomeSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setHomeSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_homesnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_homesnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set HomeSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set HomeSnap add-on:", err); }
 }
 /**
  * BillSnap add-on entitlement.
@@ -257,14 +269,15 @@ export async function hasBillSnapAddon(clerkUserId: string): Promise<boolean> {
   }
 }
 /** Grant or revoke the BillSnap add-on entitlement (webhook/admin use). */
-export async function setBillSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setBillSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_billsnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_billsnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set BillSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set BillSnap add-on:", err); }
 }
 
 /**
@@ -293,14 +306,15 @@ export async function hasContractSnapAddon(clerkUserId: string): Promise<boolean
   }
 }
 /** Grant or revoke the ContractSnap add-on entitlement (webhook/admin use). */
-export async function setContractSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setContractSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_contractsnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_contractsnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set ContractSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set ContractSnap add-on:", err); }
 }
 /**
  * BookSnap add-on entitlement.
@@ -327,14 +341,15 @@ export async function hasBookSnapAddon(clerkUserId: string): Promise<boolean> {
   }
 }
 /** Grant or revoke the BookSnap add-on entitlement (webhook/admin use). */
-export async function setBookSnapAddon(clerkUserId: string, owned: boolean): Promise<void> {
+export async function setBookSnapAddon(clerkUserId: string, owned: boolean, billingQuery?: BillingQuery): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, addon_booksnap)
       VALUES (${clerkUserId}, ${owned})
       ON CONFLICT (clerk_user_id) DO UPDATE SET addon_booksnap = ${owned}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set BookSnap add-on:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set BookSnap add-on:", err); }
 }
 /** MeetingSnap's independent 4-tier model (mirrors features/meetingsnap). */
 export type MeetingTier = "free" | "personal" | "pro" | "team";
@@ -345,14 +360,16 @@ export type MeetingTier = "free" | "personal" | "pro" | "team";
 export async function setMeetingSubscriptionTier(
   clerkUserId: string,
   tier: MeetingTier,
+  billingQuery?: BillingQuery,
 ): Promise<void> {
+  const query = billingQuery ?? sql;
   try {
-    await sql`
+    await query`
       INSERT INTO users (clerk_user_id, meeting_subscription_status)
       VALUES (${clerkUserId}, ${tier})
       ON CONFLICT (clerk_user_id) DO UPDATE SET meeting_subscription_status = ${tier}, updated_at = NOW()
     `;
-  } catch (err) { console.error("[subscription] Failed to set MeetingSnap tier:", err); }
+  } catch (err) { if (billingQuery) throw err; console.error("[subscription] Failed to set MeetingSnap tier:", err); }
 }
 
 /** GarageSnap entitlement for the signed-in user — the /garage UI gate
