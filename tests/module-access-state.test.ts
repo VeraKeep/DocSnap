@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
 import { resolveModuleAccess } from "../src/lib/module-access-state";
 
 describe("module access", () => {
   test("only an explicit denial from a configured service shows the paywall", () => {
-    expect(resolveModuleAccess({ configured: true, hasAddon: false })).toBe("locked");
-    expect(resolveModuleAccess({ configured: true, hasAddon: true })).toBe("entitled");
+    assert.equal(resolveModuleAccess({ configured: true, hasAddon: false }), "locked");
+    assert.equal(resolveModuleAccess({ configured: true, hasAddon: true }), "entitled");
   });
 
   test("unavailable or malformed responses never show the paywall", () => {
@@ -16,7 +17,7 @@ describe("module access", () => {
       { configured: true, hasAddon: "false" },
       { configured: "true", hasAddon: false },
     ]) {
-      expect(resolveModuleAccess(response)).toBe("unavailable");
+      assert.equal(resolveModuleAccess(response), "unavailable");
     }
   });
 });
