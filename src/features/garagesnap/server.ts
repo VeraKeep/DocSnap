@@ -32,6 +32,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "~/db";
+import { readModuleAccessStatus } from "~/module-entitlement-status";
 import { requireServerFunctionUser } from "~/lib/server-auth";
 import { hasGarageSnapAddon, hasHomeSnapAddon } from "~/subscription";
 import {
@@ -124,9 +125,7 @@ async function requireGarageSnapAddon(userId: string): Promise<void> {
  */
 export const getGarageSnapEntitlement = createServerFn({ method: "GET" }).handler(async (): Promise<{ configured: boolean; hasAddon: boolean }> => {
   const userId = await requireServerFunctionUser();
-  if (!process.env.DATABASE_URL) return { configured: false, hasAddon: false };
-  const hasAddon = await hasGarageSnapAddon(userId);
-  return { configured: true, hasAddon };
+  return readModuleAccessStatus("garagesnap", userId);
 });
 
 /* ------------------------------------------------------------------ */

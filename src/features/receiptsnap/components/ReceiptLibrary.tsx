@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { resolveModuleAccess, type ModuleAccessState } from "~/lib/module-access-state";
 import { Link } from "@tanstack/react-router";
 import { SignInButton, useUser } from "@clerk/tanstack-start";
 import {
@@ -184,7 +185,13 @@ export function ReceiptLibrary() {
   }, [showArchived]);
   // ReceiptSnap add-on entitlement: null = resolving, true = unlocked,
   // false = locked (show the upgrade screen).
-  const [entitled, setEntitled] = useState<boolean | null>(null);
+  const userId = user?.id;
+  const [accessCheck, setAccessCheck] = useState<{
+    userId: string;
+    status: Exclude<ModuleAccessState, "loading">;
+  } | null>(null);
+  const [accessAttempt, setAccessAttempt] = useState(0);
+  const access = accessCheck?.userId === userId ? accessCheck?.status : undefined;
 
   // Upload state
   const [file, setFile] = useState<File | null>(null);
@@ -200,22 +207,29 @@ export function ReceiptLibrary() {
   // entitlement: a user without the ReceiptSnap add-on sees the locked screen
   // and never loads the library.
   useEffect(() => {
-    if (!user) return;
-    setEntitled(null);
+    if (!userId) return;
+    let active = true;
+    setAccessCheck(null);
     setStatus("loading");
-    void getReceiptsEntitlement().then((result) => {
-      const has = result.configured && result.hasAddon;
-      setEntitled(has);
-      if (has) void load("");
-    }).catch(() => {
-      setEntitled(false);
-      setStatus("error");
-      setLoadError("ReceiptSnap couldn't be unlocked right now. Please try again.");
-    });
+
+    async function checkAccess(owner: string) {
+      try {
+        const result = await getReceiptsEntitlement();
+        if (!active) return;
+        const status = resolveModuleAccess(result);
+        setAccessCheck({ userId: owner, status });
+        if (status === "entitled") void load("");
+      } catch {
+        if (active) setAccessCheck({ userId: owner, status: "unavailable" });
+      }
+    }
+
+    void checkAccess(userId);
     return () => {
+      active = false;
       if (searchTimer.current) clearTimeout(searchTimer.current);
     };
-  }, [user, load]);
+  }, [userId, load, accessAttempt]);
 
   function handleSearchChange(value: string) {
     setQuery(value);
@@ -315,7 +329,7 @@ export function ReceiptLibrary() {
 
   // Entitlement gate UI: locked users (including paid tiers without the
   // add-on) never see the library — only the add-on upgrade screen.
-  if (entitled === null) {
+  if (!access) {
     return (
       <div
         className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60"
@@ -323,9 +337,24 @@ export function ReceiptLibrary() {
       />
     );
   }
-  if (!entitled) {
-    return <AddonLocked />;
+  if (access === "unavailable") {
+    return (
+      <div role="alert" className="mt-8 rounded-2xl border border-amber-900/60 bg-amber-950/30 p-5">
+        <p>We couldn’t check your ReceiptSnap access right now.</p>
+        <button
+          type="button"
+          className="mt-3 rounded-lg border border-amber-500/60 px-3 py-2 font-semibold"
+          onClick={() => {
+            setAccessCheck(null);
+            setAccessAttempt((attempt) => attempt + 1);
+          }}
+        >
+          Try again
+        </button>
+      </div>
+    );
   }
+  if (access === "locked") return <AddonLocked />;
 
   const noun = showArchived
     ? `archived ${receipts.length === 1 ? "receipt" : "receipts"}`

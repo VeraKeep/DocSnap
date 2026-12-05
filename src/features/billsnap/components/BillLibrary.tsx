@@ -17,6 +17,7 @@
  * change-detection smart feature is visible on the detail.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { resolveModuleAccess, type ModuleAccessState } from "~/lib/module-access-state";
 import { Link } from "@tanstack/react-router";
 import { SignInButton, useUser } from "@clerk/tanstack-start";
 import {
@@ -159,7 +160,13 @@ export function BillLibrary() {
   const [loadError, setLoadError] = useState("");
   const [selected, setSelected] = useState<Bill | null>(null);
   const [notice, setNotice] = useState("");
-  const [entitled, setEntitled] = useState<boolean | null>(null);
+  const userId = user?.id;
+  const [accessCheck, setAccessCheck] = useState<{
+    userId: string;
+    status: Exclude<ModuleAccessState, "loading">;
+  } | null>(null);
+  const [accessAttempt, setAccessAttempt] = useState(0);
+  const access = accessCheck?.userId === userId ? accessCheck?.status : undefined;
 
   // Confirm form (extracted, all editable)
   const [showForm, setShowForm] = useState(false);
@@ -206,21 +213,28 @@ export function BillLibrary() {
   }, []);
 
   useEffect(() => {
-    if (!user) return;
-    setEntitled(null);
+    if (!userId) return;
+    let active = true;
+    setAccessCheck(null);
     setStatus("loading");
-    void getBillsEntitlement()
-      .then((result) => {
-        const has = result.configured && result.hasAddon;
-        setEntitled(has);
-        if (has) void load();
-      })
-      .catch(() => {
-        setEntitled(false);
-        setStatus("error");
-        setLoadError("BillSnap couldn't be unlocked right now. Please try again.");
-      });
-  }, [user, load]);
+
+    async function checkAccess(owner: string) {
+      try {
+        const result = await getBillsEntitlement();
+        if (!active) return;
+        const status = resolveModuleAccess(result);
+        setAccessCheck({ userId: owner, status });
+        if (status === "entitled") void load();
+      } catch {
+        if (active) setAccessCheck({ userId: owner, status: "unavailable" });
+      }
+    }
+
+    void checkAccess(userId);
+    return () => {
+      active = false;
+    };
+  }, [userId, load, accessAttempt]);
 
   async function chooseFile(f?: File | null) {
     setFormError("");
@@ -349,12 +363,27 @@ export function BillLibrary() {
     return <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Loading bills" />;
   }
   if (!user) return <SignInRequired />;
-  if (entitled === null) {
+  if (!access) {
     return <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Loading bills" />;
   }
-  if (!entitled) {
-    return <AddonLocked />;
+  if (access === "unavailable") {
+    return (
+      <div role="alert" className="mt-8 rounded-2xl border border-amber-900/60 bg-amber-950/30 p-5">
+        <p>We couldn’t check your BillSnap access right now.</p>
+        <button
+          type="button"
+          className="mt-3 rounded-lg border border-amber-500/60 px-3 py-2 font-semibold"
+          onClick={() => {
+            setAccessCheck(null);
+            setAccessAttempt((attempt) => attempt + 1);
+          }}
+        >
+          Try again
+        </button>
+      </div>
+    );
   }
+  if (access === "locked") return <AddonLocked />;
 
   // Soft-delete: the DEFAULT "All" view excludes archived bills so an
   // erroneous/hostile entry is removed from the default list. Archived bills

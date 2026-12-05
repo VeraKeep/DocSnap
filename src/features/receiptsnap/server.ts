@@ -14,6 +14,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getStartContext } from "@tanstack/start-storage-context";
 import { sql } from "~/db";
+import { readModuleAccessStatus } from "~/module-entitlement-status";
 import { requireServerFunctionUser } from "~/lib/server-auth";
 import { hasReceiptSnapAddon, setReceiptSnapAddon } from "~/subscription";
 import { type ReceiptsEntitlement } from "./types";
@@ -224,9 +225,7 @@ export const whoAmI = createServerFn({ method: "GET" }).handler(async () => {
  */
 export const getReceiptsEntitlement = createServerFn({ method: "GET" }).handler(async (): Promise<ReceiptsEntitlement> => {
   const userId = await requireServerFunctionUser();
-  if (!process.env.DATABASE_URL) return { configured: false, hasAddon: false };
-  const hasAddon = await hasReceiptSnapAddon(userId);
-  return { configured: true, hasAddon };
+  return readModuleAccessStatus("receiptsnap", userId);
 });
 
 /**

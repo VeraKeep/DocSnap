@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useSearch } from "@tanstack/react-router";
 import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { resolveModuleAccess, type ModuleAccessState } from "~/lib/module-access-state";
 import { MODULE_CHECKOUT_URLS } from "~/moduleCheckout";
 import {
   completeSchedule,
@@ -1999,7 +2000,8 @@ export function HomeSnapApp() {
   const unlocked = new URLSearchParams(location.searchStr ?? "").get("unlocked") === "1";
   // HomeSnap add-on entitlement: null = resolving, true = unlocked,
   // false = locked (show the upgrade screen).
-  const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [access, setAccess] = useState<{ userId: string; state: ModuleAccessState } | null>(null);
+  const [accessAttempt, setAccessAttempt] = useState(0);
   const [configured, setConfigured] = useState(true);
   const [properties, setProperties] = useState<Property[]>([]);
   const [selectedPropertyId, setSelectedPropertyId] = useState<number | null>(null);
@@ -2072,22 +2074,26 @@ export function HomeSnapApp() {
 
   // First resolve the add-on entitlement: a user without the HomeSnap add-on
   // sees the locked screen and never loads the library.
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
-    setEntitled(null);
+    if (!userId) return;
+    let active = true;
+    setAccess({ userId, state: "loading" });
     setStatus("loading");
     void getHomeEntitlement()
       .then((result) => {
-        const has = result.configured && result.hasAddon;
-        setEntitled(has);
-        if (has) void load();
+        if (!active) return;
+        const state = resolveModuleAccess(result);
+        setAccess({ userId, state });
+        if (state === "entitled") {
+          void load();
+        }
       })
       .catch(() => {
-        setEntitled(false);
-        setStatus("error");
-        setLoadError("HomeSnap couldn't be unlocked right now. Please try again.");
+        if (active) setAccess({ userId, state: "unavailable" });
       });
-  }, [user, load]);
+    return () => { active = false; };
+  }, [userId, accessAttempt, load]);
 
   async function loadObjects(propertyId: number, keepSelection: boolean) {
     try {
@@ -2178,29 +2184,32 @@ export function HomeSnapApp() {
       <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Loading HomeSnap" />
     );
   }
-
   if (!user) return <SignInRequired />;
-
-  // Entitlement gate UI: locked users (including paid tiers without the
-  // add-on) never see the home-record UI — only the add-on upgrade screen.
-  if (entitled === null) {
+  const accessState = access?.userId === user.id ? access.state : "loading";
+  if (accessState === "loading") {
     return (
-      <div
-        className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60"
-        aria-label="Loading HomeSnap"
+      <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Checking HomeSnap access" />
+    );
+  }
+  if (accessState === "unavailable") {
+    return (
+      <ErrorCard
+        message="HomeSnap couldn't check your access right now. Please try again."
+        onRetry={() => {
+          setAccess({ userId: user.id, state: "loading" });
+          setAccessAttempt((attempt) => attempt + 1);
+        }}
       />
     );
   }
-  if (!entitled) {
-    return <AddonLocked />;
-  }
+  if (accessState === "locked") return <AddonLocked />;
 
   return (
     <div className="mt-8 space-y-8">
       {/* Purchase-confirmation banner (file 03 Section C) — shown once when a
           user returns from the live checkout with ?unlocked=1 and HomeSnap is
           now unlocked. Routes into the first-run demo. */}
-      {entitled && unlocked && !dismissUnlocked && (
+      {unlocked && !dismissUnlocked && (
         <div className="rounded-2xl border border-indigo-700/60 bg-indigo-950/40 p-5">
           <div className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
             <div>

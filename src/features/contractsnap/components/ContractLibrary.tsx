@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { resolveModuleAccess, type ModuleAccessState } from "~/lib/module-access-state";
 import { MODULE_CHECKOUT_URLS } from "~/moduleCheckout";
 import {
   createContract,
@@ -111,7 +112,8 @@ export function ContractLibrary() {
   const [aiAnswer, setAiAnswer] = useState<string | null>(null);
   const [_searchScored, setSearchScored] = useState(false);
   const [notice, setNotice] = useState("");
-  const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [access, setAccess] = useState<{ userId: string; state: ModuleAccessState } | null>(null);
+  const [accessAttempt, setAccessAttempt] = useState(0);
   const [selected, setSelected] = useState<ContractDetail | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
@@ -150,23 +152,27 @@ export function ContractLibrary() {
     }
   }, []);
 
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
-    setEntitled(null);
+    if (!userId) return;
+    let active = true;
+    setAccess({ userId, state: "loading" });
     setStatus("loading");
     void getContractsEntitlement()
       .then((result) => {
-        const has = result.configured && result.hasAddon;
-        setEntitled(has);
-        if (result.configured) setAiConfigured(result.aiConfigured);
-        if (has) void load("");
+        if (!active) return;
+        const state = resolveModuleAccess(result);
+        setAccess({ userId, state });
+        if (state === "entitled") {
+          setAiConfigured(result.aiConfigured === true);
+          void load("");
+        }
       })
       .catch(() => {
-        setEntitled(false);
-        setStatus("error");
-        setLoadError("ContractSnap couldn't be unlocked right now. Please try again.");
+        if (active) setAccess({ userId, state: "unavailable" });
       });
-  }, [user, load]);
+    return () => { active = false; };
+  }, [userId, accessAttempt, load]);
 
   function handleSearchChange(value: string) {
     setQuery(value);
@@ -274,12 +280,24 @@ export function ContractLibrary() {
     );
   }
   if (!user) return <SignInRequired />;
-  if (entitled === null) {
+  const accessState = access?.userId === user.id ? access.state : "loading";
+  if (accessState === "loading") {
     return (
-      <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Loading contracts" />
+      <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Checking ContractSnap access" />
     );
   }
-  if (!entitled) return <AddonLocked />;
+  if (accessState === "unavailable") {
+    return (
+      <ErrorCard
+        message="ContractSnap couldn't check your access right now. Please try again."
+        onRetry={() => {
+          setAccess({ userId: user.id, state: "loading" });
+          setAccessAttempt((attempt) => attempt + 1);
+        }}
+      />
+    );
+  }
+  if (accessState === "locked") return <AddonLocked />;
 
   const autoRenewCount = contracts.filter((c) => c.auto_renewal === true).length;
   const countLabel = searching

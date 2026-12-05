@@ -24,6 +24,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "~/db";
+import { readModuleAccessStatus } from "~/module-entitlement-status";
 import { requireServerFunctionUser } from "~/lib/server-auth";
 import { hasHomeSnapAddon, findUserByEmail } from "~/subscription";
 import {
@@ -293,9 +294,7 @@ async function requireHomeSnapAddon(userId: string): Promise<void> {
  */
 export const getHomeEntitlement = createServerFn({ method: "GET" }).handler(async (): Promise<{ configured: boolean; hasAddon: boolean }> => {
   const userId = await requireServerFunctionUser();
-  if (!process.env.DATABASE_URL) return { configured: false, hasAddon: false };
-  const hasAddon = await hasHomeSnapAddon(userId);
-  return { configured: true, hasAddon };
+  return readModuleAccessStatus("homesnap", userId);
 });
 
 /* ------------------------------------------------------------------ */

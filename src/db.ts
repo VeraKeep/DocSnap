@@ -38,4 +38,14 @@ function sql(
 }
 sql._warned = false;
 
-export { sql };
+// Use for reads where a confirmed empty result and a database failure must
+// remain distinguishable. Never use the optional-data fallback for these.
+async function strictSql(
+  strings: TemplateStringsArray,
+  ...values: unknown[]
+): Promise<Record<string, unknown>[]> {
+  if (!realSql) throw new Error("Database unavailable");
+  return realSql(strings, ...values) as Promise<Record<string, unknown>[]>;
+}
+
+export { sql, strictSql };

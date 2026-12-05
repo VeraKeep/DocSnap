@@ -22,6 +22,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "~/db";
+import { readModuleAccessStatus } from "~/module-entitlement-status";
 import { requireServerFunctionUser } from "~/lib/server-auth";
 import { hasContractSnapAddon } from "~/subscription";
 import {
@@ -377,13 +378,8 @@ function asDateFromFact(v: unknown): string | null {
 export const getContractsEntitlement = createServerFn({ method: "GET" }).handler(
   async (): Promise<{ configured: boolean; hasAddon: boolean; aiConfigured: boolean }> => {
     const userId = await requireServerFunctionUser();
-    if (!process.env.DATABASE_URL) return { configured: false, hasAddon: false, aiConfigured: false };
-    const hasAddon = await hasContractSnapAddon(userId);
-    return {
-      configured: true,
-      hasAddon,
-      aiConfigured: !!process.env.OPENAI_API_KEY,
-    };
+    const status = await readModuleAccessStatus("contractsnap", userId);
+    return { ...status, aiConfigured: status.configured && !!process.env.OPENAI_API_KEY };
   },
 );
 
