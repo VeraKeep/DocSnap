@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { resolveModuleAccess, type ModuleAccessState } from "~/lib/module-access-state";
 import { uploadPDFBlob } from "~/cloudSync";
 import { MODULE_CHECKOUT_URLS } from "~/moduleCheckout";
 import { createBook, deleteBook, getBooksEntitlement, listBooks } from "../server";
@@ -126,7 +127,8 @@ export function BookLibrary() {
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
-  const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [access, setAccess] = useState<{ userId: string; state: ModuleAccessState } | null>(null);
+  const [accessAttempt, setAccessAttempt] = useState(0);
   const [openBook, setOpenBook] = useState<BookRow | null>(null);
   const [openPage, setOpenPage] = useState(1);
 
@@ -162,22 +164,26 @@ export function BookLibrary() {
     }
   }, []);
 
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
-    setEntitled(null);
+    if (!userId) return;
+    let active = true;
+    setAccess({ userId, state: "loading" });
     setStatus("loading");
     void getBooksEntitlement()
       .then((result) => {
-        const has = result.configured && result.hasAddon;
-        setEntitled(has);
-        if (has) void load();
+        if (!active) return;
+        const state = resolveModuleAccess(result);
+        setAccess({ userId, state });
+        if (state === "entitled") {
+          void load();
+        }
       })
       .catch(() => {
-        setEntitled(false);
-        setStatus("error");
-        setLoadError("BookSnap couldn't be unlocked right now. Please try again.");
+        if (active) setAccess({ userId, state: "unavailable" });
       });
-  }, [user, load]);
+    return () => { active = false; };
+  }, [userId, accessAttempt, load]);
 
   function setField(field: keyof typeof EMPTY_FORM, value: string) {
     setForm((f) => ({ ...f, [field]: value }));
@@ -302,7 +308,24 @@ export function BookLibrary() {
     );
   }
   if (!user) return <SignInRequired />;
-  if (entitled === false) return <AddonLocked />;
+  const accessState = access?.userId === user.id ? access.state : "loading";
+  if (accessState === "loading") {
+    return (
+      <div className="mt-8 h-40 animate-pulse rounded-2xl border border-gray-800 bg-gray-900/60" aria-label="Checking BookSnap access" />
+    );
+  }
+  if (accessState === "unavailable") {
+    return (
+      <ErrorCard
+        message="BookSnap couldn't check your access right now. Please try again."
+        onRetry={() => {
+          setAccess({ userId: user.id, state: "loading" });
+          setAccessAttempt((attempt) => attempt + 1);
+        }}
+      />
+    );
+  }
+  if (accessState === "locked") return <AddonLocked />;
 
   const countLabel = `${books.length} ${books.length === 1 ? "book" : "books"}`;
   const readingCount = books.filter((b) => b.reading_status === "reading").length;
