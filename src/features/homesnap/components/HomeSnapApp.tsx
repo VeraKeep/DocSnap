@@ -2209,7 +2209,7 @@ export function HomeSnapApp() {
       {/* Purchase-confirmation banner (file 03 Section C) — shown once when a
           user returns from the live checkout with ?unlocked=1 and HomeSnap is
           now unlocked. Routes into the first-run demo. */}
-      {entitled && unlocked && !dismissUnlocked && (
+      {unlocked && !dismissUnlocked && (
         <div className="rounded-2xl border border-indigo-700/60 bg-indigo-950/40 p-5">
           <div className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
             <div>
