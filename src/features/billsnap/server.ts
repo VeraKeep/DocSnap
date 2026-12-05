@@ -19,6 +19,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "~/db";
+import { readModuleAccessStatus } from "~/module-entitlement-status";
 import { requireServerFunctionUser } from "~/lib/server-auth";
 import { hasBillSnapAddon } from "~/subscription";
 import {
@@ -309,9 +310,7 @@ export const extractBillFromImage = createServerFn({ method: "POST" })
 export const getBillsEntitlement = createServerFn({ method: "GET" }).handler(
   async (): Promise<{ configured: boolean; hasAddon: boolean }> => {
     const userId = await requireServerFunctionUser();
-    if (!process.env.DATABASE_URL) return { configured: false, hasAddon: false };
-    const hasAddon = await hasBillSnapAddon(userId);
-    return { configured: true, hasAddon };
+    return readModuleAccessStatus("billsnap", userId);
   },
 );
 
