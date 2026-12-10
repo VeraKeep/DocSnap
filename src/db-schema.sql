@@ -57,6 +57,13 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS addon_booksnap BOOLEAN NOT NULL DEFAU
 -- editing a bill, or having an email on file is NOT consent: only a timestamp
 -- written here is, and nothing (signup, migration, existing bill) fills it in.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS reminders_email_opt_in_at TIMESTAMPTZ;
+-- BillSnap reminder email opt-out (owner decision, 2026-12-10). A deliberate
+-- "no" is recorded here so it is distinguishable from "never asked": opt-out
+-- clears reminders_email_opt_in_at and stamps this column, and turning email
+-- back on clears it again. The reminder run reads consent from
+-- reminders_email_opt_in_at only and never writes either column, so it cannot
+-- re-enable a user who opted out.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS reminders_email_opt_out_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS webhook_events (
   id SERIAL PRIMARY KEY,
@@ -628,6 +635,7 @@ CREATE TABLE IF NOT EXISTS bill_reminder_sends (
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   last_attempt_at TIMESTAMPTZ,
+  first_attempt_at TIMESTAMPTZ,
   provider_message_id TEXT,
   sent_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -645,6 +653,16 @@ ALTER TABLE bill_reminder_sends ALTER COLUMN idempotency_key SET NOT NULL;
 ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS last_error TEXT;
 ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+-- first_attempt_at is when the first send for this (bill, due date) was made.
+-- It is what tells the run which side of the provider's 24-hour idempotency
+-- window it is on: inside it a retry is deduplicated by the provider, outside
+-- it a retry could deliver a second email. Backfilled from last_attempt_at for
+-- rows written before the column existed — the closest fact we have.
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS first_attempt_at TIMESTAMPTZ;
+UPDATE bill_reminder_sends
+   SET first_attempt_at = last_attempt_at
+ WHERE first_attempt_at IS NULL
+   AND last_attempt_at IS NOT NULL;
 -- The job's only read of this table is the ON CONFLICT probe above, which the
 -- unique constraint already serves. This index is for operators inspecting
 -- what has been sent, newest first.

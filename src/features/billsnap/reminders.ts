@@ -34,13 +34,33 @@
  * retried by the platform, or two overlapping invocations all lose the insert
  * and send nothing.
  *
- * RETRY, AND WHY THE KEY IS STORED
- * --------------------------------
+ * RETRY — TWO OUTCOMES, NOT ONE
+ * -----------------------------
  * The lead day used to be the only chance: a failed send was silently lost.
  * Now a bill stays a candidate while it is still due and unpaid, and a row that
- * is not 'sent' is picked up again on the next run. The retry is claimed with an
- * atomic UPDATE that only one run can win, and it is refused while a 'pending'
- * row is fresh (another run is sending right now) — a retry, not a second send.
+ * is not 'sent' is picked up again on the next run. But a retry is only safe
+ * when we know what happened, and there are two different things that can go
+ * wrong:
+ *
+ *   DEFINITE FAILURE — the provider answered and refused (non-2xx). Nothing was
+ *   sent, so a retry cannot duplicate anything. The row is 'failed', and it is
+ *   retried on the next run, with no time limit, while the bill is due and
+ *   unpaid.
+ *
+ *   POSSIBLY ACCEPTED — we do not know whether the email went out: the request
+ *   timed out or the connection dropped, or the provider accepted it and
+ *   writing 'sent' failed. The row stays 'pending'. A retry here is only safe
+ *   inside the provider's dedupe window, because **Resend deduplicates an
+ *   Idempotency-Key for 24 hours only** — a retry after that can deliver a
+ *   second email. So a 'pending' row is retried only while its first attempt is
+ *   less than 24 hours old; at 24 hours and beyond it is flagged for operator
+ *   review and NOT resent. An expired dedupe window is never permission to send
+ *   again.
+ *
+ * `first_attempt_at` is what tells the two sides of that line apart. It is
+ * written at claim time and never moves; `last_attempt_at` moves on every
+ * attempt and is only used as the in-flight lease (a fresh 'pending' row is
+ * another run's work, not ours).
  *
  * The failure this has to survive: the provider accepts the email, then writing
  * the result to the database fails. The row is still 'pending', so the next run
@@ -76,6 +96,18 @@ export interface ReminderSender {
   ): Promise<{ id: string }>;
 }
 
+/**
+ * Why a possibly-accepted reminder was not retried. Fixed text, so it is safe to
+ * put in a log or a cron response: it names no recipient and no message body.
+ */
+export const POSSIBLY_ACCEPTED_WINDOW_EXPIRED =
+  "provider may have accepted; dedupe window expired";
+
+export interface ReminderNeedsReview {
+  billId: number;
+  reason: string;
+}
+
 export interface ReminderRunResult {
   /** Bills selected as due today by their own reminder_lead_days, or as retries. */
   candidates: number;
@@ -89,6 +121,12 @@ export interface ReminderRunResult {
   failed: number;
   /** Bill ids that could not be sent — for the cron response, never addresses. */
   flagged: number[];
+  /**
+   * Possibly-accepted sends whose provider dedupe window has expired. They were
+   * NOT resent: the operator has to look at each one. Bill ids and a fixed
+   * reason only — never an address.
+   */
+  needsReview: ReminderNeedsReview[];
   /** Set when the whole run could not send (e.g. no API key). */
   reason?: string;
 }
@@ -102,6 +140,23 @@ export const DEFAULT_REMINDER_FROM = "BillSnap <reminders@docsnapapp.com>";
  * nobody's.
  */
 const RETRY_LEASE_MS = 15 * 60 * 1000;
+
+/**
+ * How long the provider honours an Idempotency-Key. Resend deduplicates a key
+ * for 24 hours and no longer, so this is the only span in which retrying a
+ * possibly-accepted send is safe. Past it we flag and never resend.
+ */
+export const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A definite failure is one the provider answered and refused: `describeFailure`
+ * reads the HTTP status out of it. Anything else — a timeout, a dropped
+ * connection, an accepted request with no message id — leaves the send
+ * possibly-accepted, which is a different retry rule.
+ */
+export function isDefiniteFailure(error: unknown): boolean {
+  return /^HTTP \d{3}/.test(describeFailure(error));
+}
 
 /** UTC calendar day, 'YYYY-MM-DD'. The whole job works in UTC. */
 export function utcDay(now: Date): string {
@@ -128,6 +183,16 @@ export function describeFailure(error: unknown): string {
   const code = /\(([A-Za-z0-9_.-]{1,40})\)/.exec(message)?.[1];
   if (status) return code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
   return "send failed";
+}
+
+/**
+ * A timestamptz column as milliseconds, or null. PGlite hands back a Date;
+ * Postgres drivers differ, so anything unreadable becomes null rather than NaN.
+ */
+function toMs(value: unknown): number | null {
+  if (value == null) return null;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function money(value: unknown): string {
@@ -245,6 +310,10 @@ interface Candidate {
   email: string | null;
   /** The claim row for this (bill, due date), if one already exists. */
   sendId: number | null;
+  /** That row's status, or null when there is no row yet. */
+  sendStatus: string | null;
+  /** When that row's first attempt was made, in ms, or null if unrecorded. */
+  firstAttemptAtMs: number | null;
 }
 
 /**
@@ -259,6 +328,9 @@ export async function runBillReminders(
   const today = utcDay(now);
   const nowIso = now.toISOString();
   const leaseIso = new Date(now.getTime() - RETRY_LEASE_MS).toISOString();
+  // The oldest first attempt still covered by the provider's dedupe. A
+  // 'pending' row older than this must not be resent.
+  const windowStartIso = new Date(now.getTime() - DEDUPE_WINDOW_MS).toISOString();
 
   const result: ReminderRunResult = {
     candidates: 0,
@@ -267,6 +339,7 @@ export async function runBillReminders(
     skippedNoEmail: 0,
     failed: 0,
     flagged: [],
+    needsReview: [],
   };
 
   // Selection is entirely in SQL. A bill is a candidate when it is still owed
@@ -279,7 +352,8 @@ export async function runBillReminders(
   // dropped; a user with no opt-in is excluded here and sent nothing.
   const rows = await query`
     SELECT b.id, b.vendor, b.amount_due, b.due_date, b.reminder_lead_days,
-           u.email, s.id AS send_id
+           u.email, s.id AS send_id, s.status AS send_status,
+           s.first_attempt_at
       FROM bills b
       LEFT JOIN users u ON u.clerk_user_id = b.clerk_user_id
       LEFT JOIN bill_reminder_sends s
@@ -289,6 +363,7 @@ export async function runBillReminders(
        AND b.status <> 'Paid'
        AND b.status <> 'Archived'
        AND u.reminders_email_opt_in_at IS NOT NULL
+       AND u.reminders_email_opt_out_at IS NULL
        AND b.due_date >= ${today}
        AND (
              b.due_date = to_char(${today}::date + b.reminder_lead_days, 'YYYY-MM-DD')
@@ -305,6 +380,8 @@ export async function runBillReminders(
     leadDays: Number(row.reminder_lead_days ?? 0),
     email: typeof row.email === "string" && row.email.trim() ? row.email.trim() : null,
     sendId: row.send_id == null ? null : Number(row.send_id),
+    sendStatus: typeof row.send_status === "string" ? row.send_status : null,
+    firstAttemptAtMs: toMs(row.first_attempt_at),
   }));
 
   result.candidates = candidates.length;
@@ -338,17 +415,44 @@ export async function runBillReminders(
     let idempotencyKey = "";
 
     if (bill.sendId != null) {
-      // The row exists and is not 'sent'. Take it only if it failed, or if it
-      // has been 'pending' long enough that no run is still working on it —
-      // the atomic UPDATE means two overlapping runs cannot both win.
+      // A 'pending' row is a send we cannot account for — possibly accepted. It
+      // may be retried only inside the provider's 24-hour dedupe window; at 24
+      // hours and beyond a retry could deliver a second email, so it is flagged
+      // for the operator and never resent. An unrecorded first attempt counts
+      // as expired: without it we cannot prove the retry is safe.
+      //
+      // A 'failed' row is a definite failure — the provider answered and
+      // refused — so nothing was sent and the retry has no time limit.
+      if (bill.sendStatus === "pending") {
+        const firstAttempt = bill.firstAttemptAtMs;
+        const insideWindow =
+          firstAttempt != null && now.getTime() - firstAttempt < DEDUPE_WINDOW_MS;
+        if (!insideWindow) {
+          result.needsReview.push({
+            billId: bill.id,
+            reason: POSSIBLY_ACCEPTED_WINDOW_EXPIRED,
+          });
+          continue;
+        }
+      }
+
+      // Take the row only if it definitely failed, or if it is possibly-accepted
+      // and still inside the dedupe window and not in flight in another run.
+      // The atomic UPDATE means two overlapping runs cannot both win, and the
+      // window predicate is repeated here so a concurrent run cannot slip past
+      // it either.
       const retried = await query`
         UPDATE bill_reminder_sends
-           SET status = 'pending', last_attempt_at = ${nowIso}::timestamptz
+           SET status = 'pending',
+               last_attempt_at = ${nowIso}::timestamptz,
+               first_attempt_at = COALESCE(first_attempt_at, ${nowIso}::timestamptz)
          WHERE id = ${bill.sendId}
            AND (
                  status = 'failed'
                  OR (
                       status = 'pending'
+                      AND first_attempt_at IS NOT NULL
+                      AND first_attempt_at > ${windowStartIso}::timestamptz
                       AND (last_attempt_at IS NULL OR last_attempt_at < ${leaseIso}::timestamptz)
                     )
                )
@@ -363,12 +467,14 @@ export async function runBillReminders(
     if (sendId == null) {
       const claimed = await query`
         INSERT INTO bill_reminder_sends
-               (bill_id, due_date, status, idempotency_key, last_attempt_at)
+               (bill_id, due_date, status, idempotency_key,
+                last_attempt_at, first_attempt_at)
         VALUES (
           ${bill.id},
           ${bill.due_date},
           'pending',
           ${reminderIdempotencyKey(bill.id, bill.due_date)},
+          ${nowIso}::timestamptz,
           ${nowIso}::timestamptz
         )
         ON CONFLICT (bill_id, due_date) DO NOTHING
@@ -402,15 +508,23 @@ export async function runBillReminders(
       );
       messageId = message.id;
     } catch (error) {
-      // 4. The provider rejected it, or the network failed. Keep the row: it
-      // holds the idempotency key the next run needs, and it is the trace that
-      // says this reminder could not be sent. Only the status/code is stored.
+      // 4. The provider refused it, or the request never completed. Keep the
+      // row: it holds the idempotency key the next run needs, and it is the
+      // trace that says this reminder could not be sent. Only the status/code
+      // is stored.
+      //
+      // The two are not the same thing. A refusal (non-2xx) is a definite
+      // failure: nothing was sent, so the row becomes 'failed' and is retried
+      // with no time limit. A timeout or a dropped connection leaves the send
+      // possibly-accepted, so the row stays 'pending' and the 24-hour dedupe
+      // window decides whether it may be retried.
       result.failed++;
       result.flagged.push(bill.id);
+      const definite = isDefiniteFailure(error);
       try {
         await query`
           UPDATE bill_reminder_sends
-             SET status = 'failed',
+             SET status = ${definite ? "failed" : "pending"},
                  attempts = attempts + 1,
                  last_error = ${describeFailure(error)},
                  last_attempt_at = ${nowIso}::timestamptz

@@ -8,6 +8,12 @@
  * always injected, and the fake models the provider's idempotency (a repeat of
  * a key it has already accepted returns the first message id instead of
  * sending again) so the retry tests prove the real guarantee, not a tautology.
+ *
+ * The fake's dedupe is a function of TIME, not a permanent set: Resend honours
+ * an Idempotency-Key for 24 hours only, so the fake forgets a key once 24 hours
+ * have passed on its clock. A test that retries inside the window therefore
+ * proves the provider would have deduplicated, and a test that retries after it
+ * proves the run must not ask at all.
  */
 
 import { after, before, beforeEach, describe, test } from "node:test";
@@ -15,11 +21,16 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import {
+  DEDUPE_WINDOW_MS,
   runBillReminders,
   type ReminderEmail,
   type ReminderQuery,
   type ReminderSender,
 } from "../src/features/billsnap/reminders";
+import {
+  getReminderPreference,
+  setReminderEmailEnabled,
+} from "../src/features/billsnap/reminderPreferences";
 import { GET as reminderRunGET } from "../src/routes/api/-billsnap-reminder-run";
 
 const db = new PGlite();
@@ -34,6 +45,10 @@ const notOptedInEmail = "no-opt-in@example.invalid";
 const NOW = new Date("2026-12-01T09:00:00.000Z");
 /** The next day's run, for the retry tests. */
 const NEXT_DAY = new Date("2026-12-02T09:00:00.000Z");
+/** 23 hours after NOW: still inside the provider's 24-hour dedupe window. */
+const INSIDE_WINDOW = new Date(NOW.getTime() + 23 * 60 * 60 * 1000);
+/** 24 hours and one minute after NOW: the window has expired. */
+const WINDOW_EXPIRED = new Date(NOW.getTime() + DEDUPE_WINDOW_MS + 60 * 1000);
 
 function statement(parts: TemplateStringsArray, values: unknown[]): string {
   return parts.map((part, i) => (i < values.length ? `${part}$${i + 1}` : part)).join("");
@@ -57,7 +72,7 @@ function failingQuery(matcher: RegExp, message: string): ReminderQuery {
 }
 
 type FakeSender = ReminderSender & {
-  /** Emails the provider actually accepted (one per key, as Resend would). */
+  /** Emails the provider actually accepted (one per key inside its window). */
   sent: ReminderEmail[];
   /** Every key presented, in order — repeats included. */
   keys: string[];
@@ -65,11 +80,32 @@ type FakeSender = ReminderSender & {
   failWith: string | null;
 };
 
-/** A sender that records what it was asked to send and never touches a network. */
-function fakeSender(): FakeSender {
+/**
+ * A clock the fake reads, so its dedupe window moves with the run's clock. Each
+ * test sets it to the same instant it hands `runBillReminders({ now })`.
+ */
+function clockAt(start: Date) {
+  const state = { now: start };
+  return {
+    get: () => state.now,
+    set: (next: Date) => {
+      state.now = next;
+    },
+  };
+}
+
+/**
+ * A sender that records what it was asked to send and never touches a network.
+ *
+ * Its idempotency behaves like Resend's: the same key presented again inside 24
+ * hours of the accepted request returns the first message id and sends nothing,
+ * and the same key presented after 24 hours is a NEW request — which is exactly
+ * why the run must never retry a possibly-accepted send past the window.
+ */
+function fakeSender(clock: () => Date = () => NOW): FakeSender {
   const sent: ReminderEmail[] = [];
   const keys: string[] = [];
-  const accepted = new Map<string, string>();
+  const accepted = new Map<string, { id: string; at: number }>();
   const sender: FakeSender = {
     sent,
     keys,
@@ -77,11 +113,13 @@ function fakeSender(): FakeSender {
     async send(email, options) {
       keys.push(options.idempotencyKey);
       if (sender.failWith) throw new Error(sender.failWith);
+      const at = clock().getTime();
       const seen = accepted.get(options.idempotencyKey);
-      // Resend recognises the retry: same request, no second email.
-      if (seen) return { id: seen };
+      // Inside the window Resend recognises the retry: no second email.
+      if (seen && at - seen.at < DEDUPE_WINDOW_MS) return { id: seen.id };
+      // Never seen, or the key has expired — this would be a second email.
       const id = `msg_fixture_${sent.length + 1}`;
-      accepted.set(options.idempotencyKey, id);
+      accepted.set(options.idempotencyKey, { id, at });
       sent.push(email);
       return { id };
     },
@@ -92,14 +130,16 @@ function fakeSender(): FakeSender {
 async function addUser(
   clerkUserId: string,
   email: string | null,
-  options: { optedIn?: boolean } = {},
+  options: { optedIn?: boolean; optedOutAt?: string | null } = {},
 ) {
   await query`
-    INSERT INTO users (clerk_user_id, email, reminders_email_opt_in_at)
+    INSERT INTO users (clerk_user_id, email, reminders_email_opt_in_at,
+                       reminders_email_opt_out_at)
     VALUES (
       ${clerkUserId},
       ${email},
-      ${options.optedIn === false ? null : "2026-11-30T12:00:00.000Z"}::timestamptz
+      ${options.optedIn === false ? null : "2026-11-30T12:00:00.000Z"}::timestamptz,
+      ${options.optedOutAt ?? null}::timestamptz
     )
   `;
 }
@@ -129,7 +169,7 @@ async function addBill(input: {
 
 async function reminderRows() {
   return query`SELECT bill_id, due_date, status, idempotency_key, attempts, last_error,
-                      provider_message_id, sent_at
+                      provider_message_id, sent_at, first_attempt_at
                  FROM bill_reminder_sends ORDER BY id`;
 }
 
@@ -359,6 +399,79 @@ describe("BillSnap reminder opt-in", () => {
   });
 });
 
+describe("BillSnap reminder opt-out", () => {
+  test("a deliberate no is recorded and is not the same as never asked", async () => {
+    // never asked: both columns null
+    await addUser("user_billsnapneverasked", "never-asked@example.invalid", {
+      optedIn: false,
+    });
+    const neverAsked = await getReminderPreference("user_billsnapneverasked", { query });
+    assert.equal(neverAsked.emailEnabled, false);
+    assert.equal(neverAsked.optInAt, null);
+    assert.equal(neverAsked.optOutAt, null);
+
+    // opted out: the opt-in is cleared and the "no" is stamped
+    const optedOut = await setReminderEmailEnabled(owner, false, { query, now: NOW });
+    assert.equal(optedOut.emailEnabled, false);
+    assert.equal(optedOut.optInAt, null);
+    assert.equal(optedOut.optOutAt, NOW.toISOString());
+
+    // opted back in: on again, and the old "no" no longer stands
+    const back = await setReminderEmailEnabled(owner, true, { query, now: NEXT_DAY });
+    assert.equal(back.emailEnabled, true);
+    assert.equal(back.optInAt, NEXT_DAY.toISOString());
+    assert.equal(back.optOutAt, null);
+  });
+
+  test("opt-in then opt-out → no send, and the run does not re-enable it", async () => {
+    const billId = await addBill({ dueDate: "2026-12-01", leadDays: 0 });
+
+    const on = await setReminderEmailEnabled(owner, true, { query, now: NOW });
+    assert.equal(on.emailEnabled, true);
+
+    const sender = fakeSender();
+    const first = await run({ sender });
+    assert.equal(first.sent, 1);
+    assert.equal(sender.sent.length, 1);
+
+    const off = await setReminderEmailEnabled(owner, false, { query, now: NEXT_DAY });
+    assert.equal(off.emailEnabled, false);
+    assert.equal(off.optInAt, null);
+    assert.equal(off.optOutAt, NEXT_DAY.toISOString());
+
+    // Make the row a retry candidate: without consent the retry must not fire.
+    await query`UPDATE bill_reminder_sends SET status = 'failed' WHERE bill_id = ${billId}`;
+
+    const after = await run({ sender, now: NEXT_DAY });
+    assert.equal(after.candidates, 0, "an explicit opt-out removes the user from the run");
+    assert.equal(after.sent, 0);
+    assert.equal(sender.sent.length, 1, "no email was sent after the opt-out");
+    assert.equal((await reminderRows())[0].status, "failed", "the row was not retried");
+
+    // The run wrote nothing to the consent columns: the opt-out still stands.
+    const still = await getReminderPreference(owner, { query });
+    assert.equal(still.emailEnabled, false);
+    assert.equal(still.optInAt, null);
+    assert.equal(still.optOutAt, NEXT_DAY.toISOString());
+  });
+
+  test("an opted-out user is sent nothing, and nothing is claimed for them", async () => {
+    await addUser(notOptedInOwner, notOptedInEmail, {
+      optedIn: false,
+      optedOutAt: "2026-11-29T12:00:00.000Z",
+    });
+    await addBill({ clerkUserId: notOptedInOwner, dueDate: "2026-12-01", leadDays: 0 });
+
+    const sender = fakeSender();
+    const result = await run({ sender });
+
+    assert.equal(result.candidates, 0);
+    assert.equal(result.sent, 0);
+    assert.equal(sender.keys.length, 0);
+    assert.equal((await reminderRows()).length, 0);
+  });
+});
+
 describe("BillSnap reminder retry", () => {
   test("a temporary failure retries the next day while the bill is still due", async () => {
     // Due 2026-12-05 with a 4-day lead: the lead day is today, 2026-12-01.
@@ -437,7 +550,8 @@ describe("BillSnap reminder idempotency", () => {
   test("accepted-but-unsaved does not duplicate — the same key is retried", async () => {
     const billId = await addBill({ dueDate: "2026-12-05", leadDays: 4 });
 
-    const sender = fakeSender();
+    const clock = clockAt(NOW);
+    const sender = fakeSender(clock.get);
     // The provider accepts the email; recording that fact fails.
     const brokenWrite = failingQuery(/status = 'sent'/, "synthetic write failure");
 
@@ -455,13 +569,17 @@ describe("BillSnap reminder idempotency", () => {
     const firstKey = sender.keys[0];
     assert.equal(firstKey, `billsnap:${billId}:2026-12-05`);
 
-    // The next day's run retries with the stored key. The provider recognises
-    // it, so the retry is a success and no second email is sent.
-    const nextDay = await run({ sender, now: NEXT_DAY });
+    // A retry INSIDE the 24-hour window, with the stored key: the provider
+    // still deduplicates it, so the retry is a success and no second email is
+    // sent. (Outside the window the run must not ask at all — see the test
+    // below.)
+    clock.set(INSIDE_WINDOW);
+    const retry = await run({ sender, now: INSIDE_WINDOW });
 
-    assert.equal(nextDay.sent, 1);
-    assert.equal(nextDay.failed, 0);
-    assert.deepEqual(nextDay.flagged, []);
+    assert.equal(retry.sent, 1);
+    assert.equal(retry.failed, 0);
+    assert.deepEqual(retry.flagged, []);
+    assert.deepEqual(retry.needsReview, []);
     assert.equal(sender.keys.length, 2, "the retry presented a key");
     assert.equal(sender.keys[1], firstKey, "and it was the identical stored key");
     assert.equal(sender.sent.length, 1, "only one email was actually sent");
@@ -470,6 +588,114 @@ describe("BillSnap reminder idempotency", () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].status, "sent");
     assert.equal(rows[0].provider_message_id, "msg_fixture_1");
+  });
+
+  test("a possibly-accepted send is NOT resent at 24 hours plus one minute", async () => {
+    const billId = await addBill({ dueDate: "2026-12-05", leadDays: 4 });
+
+    const clock = clockAt(NOW);
+    const sender = fakeSender(clock.get);
+    // The provider accepted the email; the write that records it failed.
+    const brokenWrite = failingQuery(/status = 'sent'/, "synthetic write failure");
+    const leadDay = await run({ sender, query: brokenWrite, now: NOW });
+
+    assert.equal(leadDay.sent, 0);
+    assert.equal(sender.sent.length, 1, "the provider did accept the first email");
+    assert.equal(sender.keys.length, 1);
+
+    const pending = (await reminderRows())[0];
+    assert.equal(pending.status, "pending", "possibly accepted — the row stays pending");
+    assert.ok(pending.first_attempt_at, "the first attempt is recorded");
+    const firstKey = sender.keys[0];
+
+    // 24 hours and one minute later the provider has forgotten the key: a retry
+    // could deliver a second email. The run must flag it and not resend.
+    clock.set(WINDOW_EXPIRED);
+    const later = await run({ sender, now: WINDOW_EXPIRED });
+
+    assert.equal(later.candidates, 1);
+    assert.equal(later.sent, 0);
+    assert.equal(later.failed, 0, "an expired window is not a send failure");
+    assert.deepEqual(later.flagged, []);
+    assert.deepEqual(later.needsReview, [
+      {
+        billId,
+        reason: "provider may have accepted; dedupe window expired",
+      },
+    ]);
+    assert.equal(sender.keys.length, 1, "the fake was not called a second time");
+    assert.equal(sender.sent.length, 1, "exactly one email was ever sent");
+
+    const rows = await reminderRows();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "pending", "the row is left for the operator, not retried");
+    assert.equal(rows[0].idempotency_key, firstKey);
+    assert.equal(rows[0].provider_message_id, null);
+    assert.equal(rows[0].sent_at, null);
+  });
+
+  test("a definite failure is still retried beyond 24 hours", async () => {
+    const billId = await addBill({ dueDate: "2026-12-09", leadDays: 8 });
+
+    const clock = clockAt(NOW);
+    const sender = fakeSender(clock.get);
+    // The provider answered and refused: nothing was sent, so nothing can duplicate.
+    sender.failWith = "Resend rejected the reminder: HTTP 503 (service_unavailable)";
+    const leadDay = await run({ sender, now: NOW });
+
+    assert.equal(leadDay.failed, 1);
+    assert.deepEqual(leadDay.flagged, [billId]);
+    assert.deepEqual(leadDay.needsReview, []);
+    const failedRow = (await reminderRows())[0];
+    assert.equal(failedRow.status, "failed");
+    assert.ok(failedRow.first_attempt_at);
+
+    // Three days later — well past the dedupe window — the retry is still safe,
+    // because a refusal sent nothing.
+    const threeDays = new Date(NOW.getTime() + 3 * 24 * 60 * 60 * 1000);
+    clock.set(threeDays);
+    sender.failWith = null;
+    const retry = await run({ sender, now: threeDays });
+
+    assert.equal(retry.candidates, 1);
+    assert.equal(retry.sent, 1);
+    assert.equal(retry.failed, 0);
+    assert.deepEqual(retry.needsReview, []);
+    assert.equal(sender.sent.length, 1);
+    assert.deepEqual(sender.keys, [`billsnap:${billId}:2026-12-09`, `billsnap:${billId}:2026-12-09`]);
+
+    const rows = await reminderRows();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "sent");
+  });
+
+  test("a dropped connection leaves the row pending, not failed", async () => {
+    const billId = await addBill({ dueDate: "2026-12-05", leadDays: 4 });
+
+    const clock = clockAt(NOW);
+    const sender = fakeSender(clock.get);
+    // No HTTP status: we do not know whether it went out.
+    sender.failWith = "fetch failed";
+    const leadDay = await run({ sender, now: NOW });
+
+    assert.equal(leadDay.failed, 1);
+    assert.deepEqual(leadDay.flagged, [billId]);
+    const row = (await reminderRows())[0];
+    assert.equal(row.status, "pending", "possibly accepted, so not a definite failure");
+    assert.equal(row.last_error, "send failed");
+    assert.equal(row.idempotency_key, `billsnap:${billId}:2026-12-05`);
+
+    // Inside the window the retry is safe, and it reuses the stored key.
+    clock.set(INSIDE_WINDOW);
+    sender.failWith = null;
+    const retry = await run({ sender, now: INSIDE_WINDOW });
+
+    assert.equal(retry.sent, 1);
+    assert.deepEqual(sender.keys, [
+      `billsnap:${billId}:2026-12-05`,
+      `billsnap:${billId}:2026-12-05`,
+    ]);
+    assert.equal(sender.sent.length, 1);
   });
 });
 
@@ -516,6 +742,10 @@ describe("reminder cron route", () => {
       assert.equal(typeof body.skippedNoEmail, "number");
       assert.equal(typeof body.failed, "number");
       assert.ok(Array.isArray(body.flagged), "the response says which bills could not be sent");
+      assert.ok(
+        Array.isArray(body.needsReview),
+        "the response separates possibly-accepted sends the operator must review",
+      );
     } finally {
       if (previous === undefined) delete process.env.CRON_SECRET;
       else process.env.CRON_SECRET = previous;
