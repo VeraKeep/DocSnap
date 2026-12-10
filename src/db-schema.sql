@@ -587,3 +587,36 @@ CREATE TABLE IF NOT EXISTS cloud_documents (
 -- semantics where new documents are unshifted to the front).
 CREATE INDEX IF NOT EXISTS idx_cloud_documents_clerk_user_id_date
   ON cloud_documents (clerk_user_id, date DESC);
+
+-- BillSnap reminder sends — the record that makes a duplicate reminder
+-- structurally impossible, not merely unlikely.
+--
+-- The daily reminder job reserves a row here with
+--   INSERT … ON CONFLICT (bill_id, due_date) DO NOTHING RETURNING id
+-- BEFORE it calls the email provider. Only the run that gets a row back may
+-- send. Every other run — a re-run later the same day, an overlapping cron
+-- invocation, a retried request — gets no row and sends nothing. The
+-- UNIQUE (bill_id, due_date) constraint is what enforces this, so the
+-- guarantee lives in the database rather than in the job's control flow.
+--
+-- status: 'pending' while the send is in flight, 'sent' once the provider
+-- accepted it. A failed send deletes the pending row so the next day's run
+-- retries; a failure is never left looking sent.
+-- due_date is the bill's due date (bills.due_date is TEXT 'YYYY-MM-DD'), so
+-- one reminder is sent per bill per due date — a bill that is paid and then
+-- re-dated is a new reminder, the same due date never is.
+CREATE TABLE IF NOT EXISTS bill_reminder_sends (
+  id SERIAL PRIMARY KEY,
+  bill_id INTEGER NOT NULL REFERENCES bills (id) ON DELETE CASCADE,
+  due_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider_message_id TEXT,
+  sent_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT bill_reminder_sends_bill_due_date_key UNIQUE (bill_id, due_date)
+);
+-- The job's only read of this table is the ON CONFLICT probe above, which the
+-- unique constraint already serves. This index is for operators inspecting
+-- what has been sent, newest first.
+CREATE INDEX IF NOT EXISTS idx_bill_reminder_sends_created_at
+  ON bill_reminder_sends (created_at DESC);
