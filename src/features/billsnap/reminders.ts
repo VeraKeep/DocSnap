@@ -2,8 +2,15 @@
  * BillSnap reminder sending — the daily job.
  *
  * `bills.reminder_lead_days` has been written by the setter since BillSnap
- * shipped and read by nothing. This module is the reader: it finds bills whose
- * due date is `reminder_lead_days` away from today and emails the owner.
+ * shipped and read by nothing. This module is the reader: it emails a bill's
+ * owner when their own lead time reaches zero, and retries a reminder that
+ * could not be sent while the bill is still due and unpaid.
+ *
+ * CONSENT COMES FROM ONE PLACE
+ * ----------------------------
+ * `users.reminders_email_opt_in_at` is the only consent signal. A saved
+ * reminder lead, an edited bill, or an email address on file is not consent:
+ * a user whose opt-in is NULL is not even a candidate.
  *
  * SEND-ONCE, AND WHY THIS ORDER
  * -----------------------------
@@ -11,23 +18,37 @@
  * two concurrent runs can both pass. Instead it *claims* the reminder in the
  * database first:
  *
- *   1. INSERT INTO bill_reminder_sends (bill_id, due_date, status)
- *      VALUES (…, 'pending')
+ *   1. INSERT INTO bill_reminder_sends (…, status 'pending', idempotency_key)
  *      ON CONFLICT (bill_id, due_date) DO NOTHING
- *      RETURNING id;
- *   2. No row returned → another run already owns this reminder → skip.
+ *      RETURNING id, idempotency_key;
+ *   2. No row returned → another run owns this reminder → skip.
  *   3. Row returned → this run owns it. Send.
  *   4. Success → mark the row 'sent' with the provider message id and sent_at.
- *   5. Failure → DELETE the pending row, so the next run retries, and count it
- *      as failed. A failed send is never left looking sent.
+ *   5. Failure → mark the row 'failed' with the attempt count and a provider
+ *      status/code, and keep it. Deleting it would throw away the idempotency
+ *      key the retry depends on and leave no trace that a reminder was missed.
  *
  * The UNIQUE (bill_id, due_date) constraint on bill_reminder_sends is what
  * makes the duplicate impossible: the insert either wins or does nothing, and
  * Postgres decides that atomically. A second run of the same day, a cron
  * retried by the platform, or two overlapping invocations all lose the insert
- * and send nothing. Because the claim happens *before* the send and the row is
- * only removed on failure, a crash between claim and send leaves a 'pending'
- * row that blocks a duplicate — an at-most-once reminder, never a double one.
+ * and send nothing.
+ *
+ * RETRY, AND WHY THE KEY IS STORED
+ * --------------------------------
+ * The lead day used to be the only chance: a failed send was silently lost.
+ * Now a bill stays a candidate while it is still due and unpaid, and a row that
+ * is not 'sent' is picked up again on the next run. The retry is claimed with an
+ * atomic UPDATE that only one run can win, and it is refused while a 'pending'
+ * row is fresh (another run is sending right now) — a retry, not a second send.
+ *
+ * The failure this has to survive: the provider accepts the email, then writing
+ * the result to the database fails. The row is still 'pending', so the next run
+ * retries — and must not send a second email. The key
+ * `billsnap:<bill_id>:<due_date>` is written once at claim time and reused on
+ * every retry, and it travels to the provider as the Idempotency-Key header, so
+ * a retry the provider recognises is recorded as the success it is instead of
+ * becoming a duplicate email.
  *
  * No new dependency: the provider is called with `fetch`, and the sender is
  * injected so tests can run against a fake with no network at all.
@@ -49,29 +70,64 @@ export interface ReminderEmail {
 
 /** Injected transport. Resolves with the provider's message id, or throws. */
 export interface ReminderSender {
-  send(email: ReminderEmail): Promise<{ id: string }>;
+  send(
+    email: ReminderEmail,
+    options: { idempotencyKey: string },
+  ): Promise<{ id: string }>;
 }
 
 export interface ReminderRunResult {
-  /** Bills selected as due today by their own reminder_lead_days. */
+  /** Bills selected as due today by their own reminder_lead_days, or as retries. */
   candidates: number;
-  /** Reminders actually sent in this run. */
+  /** Reminders actually sent (or confirmed already accepted) in this run. */
   sent: number;
   /** Candidates another run had already claimed (the send-once rule). */
   skippedAlreadySent: number;
   /** Candidates whose owner has no email address on file. */
   skippedNoEmail: number;
-  /** Candidates whose send failed — no 'sent' row is left behind. */
+  /** Candidates whose send failed or could not be recorded. */
   failed: number;
+  /** Bill ids that could not be sent — for the cron response, never addresses. */
+  flagged: number[];
   /** Set when the whole run could not send (e.g. no API key). */
   reason?: string;
 }
 
 export const DEFAULT_REMINDER_FROM = "BillSnap <reminders@docsnapapp.com>";
 
+/**
+ * How long a 'pending' row is treated as in flight by another run before this
+ * run may retry it. The job runs once a day, so this only ever matters for a
+ * run that died mid-send: a fresh row is another invocation's, a stale one is
+ * nobody's.
+ */
+const RETRY_LEASE_MS = 15 * 60 * 1000;
+
 /** UTC calendar day, 'YYYY-MM-DD'. The whole job works in UTC. */
 export function utcDay(now: Date): string {
   return now.toISOString().slice(0, 10);
+}
+
+/**
+ * The provider idempotency key for one bill on one due date. Deterministic and
+ * stored at claim time: every retry of the same (bill_id, due_date) reuses it,
+ * and it is never re-minted.
+ */
+export function reminderIdempotencyKey(billId: number, dueDate: string): string {
+  return `billsnap:${billId}:${dueDate}`;
+}
+
+/**
+ * What to store in `last_error`. The provider status and error code only: a
+ * raw error message can echo the recipient address or the message body, so
+ * anything we cannot read as an HTTP status becomes a generic phrase.
+ */
+export function describeFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const status = /HTTP (\d{3})/.exec(message)?.[1];
+  const code = /\(([A-Za-z0-9_.-]{1,40})\)/.exec(message)?.[1];
+  if (status) return code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
+  return "send failed";
 }
 
 function money(value: unknown): string {
@@ -117,6 +173,10 @@ export function buildReminderEmail(input: {
  * The API key is never logged and never put in an error message, and the
  * recipient address is never logged in full: a failure reports the HTTP status
  * and the provider's error code only.
+ *
+ * `Idempotency-Key` is the stored per-(bill, due date) key: Resend treats a
+ * repeat with the same key as the same request, so a retry after a half-written
+ * run cannot produce a second email.
  */
 export function createResendSender(
   apiKey: string,
@@ -124,12 +184,13 @@ export function createResendSender(
   fetchImpl: typeof fetch = fetch,
 ): ReminderSender {
   return {
-    async send(email) {
+    async send(email, options) {
       const response = await fetchImpl("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           authorization: `Bearer ${apiKey}`,
           "content-type": "application/json",
+          "idempotency-key": options.idempotencyKey,
         },
         body: JSON.stringify({
           from,
@@ -182,6 +243,8 @@ interface Candidate {
   due_date: string;
   leadDays: number;
   email: string | null;
+  /** The claim row for this (bill, due date), if one already exists. */
+  sendId: number | null;
 }
 
 /**
@@ -194,6 +257,8 @@ export async function runBillReminders(
   const now = options.now ?? new Date();
   const query = options.query ?? defaultQuery;
   const today = utcDay(now);
+  const nowIso = now.toISOString();
+  const leaseIso = new Date(now.getTime() - RETRY_LEASE_MS).toISOString();
 
   const result: ReminderRunResult = {
     candidates: 0,
@@ -201,21 +266,34 @@ export async function runBillReminders(
     skippedAlreadySent: 0,
     skippedNoEmail: 0,
     failed: 0,
+    flagged: [],
   };
 
-  // Selection is entirely in SQL, including the date arithmetic: a bill is due
-  // when its due_date equals today + its own reminder_lead_days. Paid and
-  // archived bills are done — no reminder. LEFT JOIN so a user with no email is
-  // counted (skippedNoEmail) rather than silently dropped from the run.
+  // Selection is entirely in SQL. A bill is a candidate when it is still owed
+  // (not Paid, not Archived, not already past its due date), its owner has
+  // opted in to reminder email, and either today is its own lead day or a
+  // claim row already exists that is not 'sent' — a genuine retry of something
+  // that did not land, not a new trigger. A bill created after its lead day has
+  // no row, so it is not emailed immediately. LEFT JOIN users so an opted-in
+  // user with no email is counted (skippedNoEmail) rather than silently
+  // dropped; a user with no opt-in is excluded here and sent nothing.
   const rows = await query`
-    SELECT b.id, b.vendor, b.amount_due, b.due_date, b.reminder_lead_days, u.email
+    SELECT b.id, b.vendor, b.amount_due, b.due_date, b.reminder_lead_days,
+           u.email, s.id AS send_id
       FROM bills b
       LEFT JOIN users u ON u.clerk_user_id = b.clerk_user_id
+      LEFT JOIN bill_reminder_sends s
+             ON s.bill_id = b.id AND s.due_date = b.due_date
      WHERE b.reminder_lead_days IS NOT NULL
        AND b.due_date IS NOT NULL
        AND b.status <> 'Paid'
        AND b.status <> 'Archived'
-       AND b.due_date = to_char(${today}::date + b.reminder_lead_days, 'YYYY-MM-DD')
+       AND u.reminders_email_opt_in_at IS NOT NULL
+       AND b.due_date >= ${today}
+       AND (
+             b.due_date = to_char(${today}::date + b.reminder_lead_days, 'YYYY-MM-DD')
+             OR (s.id IS NOT NULL AND s.status <> 'sent')
+           )
      ORDER BY b.id
   `;
 
@@ -226,6 +304,7 @@ export async function runBillReminders(
     due_date: String(row.due_date),
     leadDays: Number(row.reminder_lead_days ?? 0),
     email: typeof row.email === "string" && row.email.trim() ? row.email.trim() : null,
+    sendId: row.send_id == null ? null : Number(row.send_id),
   }));
 
   result.candidates = candidates.length;
@@ -243,6 +322,7 @@ export async function runBillReminders(
   // reason, no per-bill retry storm.
   if (!apiKey) {
     result.failed = sendable.length;
+    result.flagged = sendable.map((bill) => bill.id);
     result.reason = "RESEND_API_KEY is not set — no reminder was sent.";
     return result;
   }
@@ -252,18 +332,59 @@ export async function runBillReminders(
     createResendSender(apiKey, options.from ?? process.env.BILLSNAP_REMINDER_FROM ?? DEFAULT_REMINDER_FROM);
 
   for (const bill of sendable) {
-    // 1. Claim. Whoever gets a row back owns the send; everyone else skips.
-    const claimed = await query`
-      INSERT INTO bill_reminder_sends (bill_id, due_date, status)
-      VALUES (${bill.id}, ${bill.due_date}, 'pending')
-      ON CONFLICT (bill_id, due_date) DO NOTHING
-      RETURNING id
-    `;
-    const sendId = claimed[0]?.id;
-    if (sendId == null) {
-      result.skippedAlreadySent++;
-      continue;
+    // 1. Claim. A retry re-uses the row and its stored key; a first attempt
+    // inserts one. Whoever gets a row back owns the send; everyone else skips.
+    let sendId: number | null = null;
+    let idempotencyKey = "";
+
+    if (bill.sendId != null) {
+      // The row exists and is not 'sent'. Take it only if it failed, or if it
+      // has been 'pending' long enough that no run is still working on it —
+      // the atomic UPDATE means two overlapping runs cannot both win.
+      const retried = await query`
+        UPDATE bill_reminder_sends
+           SET status = 'pending', last_attempt_at = ${nowIso}::timestamptz
+         WHERE id = ${bill.sendId}
+           AND (
+                 status = 'failed'
+                 OR (
+                      status = 'pending'
+                      AND (last_attempt_at IS NULL OR last_attempt_at < ${leaseIso}::timestamptz)
+                    )
+               )
+        RETURNING id, idempotency_key
+      `;
+      if (retried[0]?.id != null) {
+        sendId = Number(retried[0].id);
+        idempotencyKey = String(retried[0].idempotency_key);
+      }
     }
+
+    if (sendId == null) {
+      const claimed = await query`
+        INSERT INTO bill_reminder_sends
+               (bill_id, due_date, status, idempotency_key, last_attempt_at)
+        VALUES (
+          ${bill.id},
+          ${bill.due_date},
+          'pending',
+          ${reminderIdempotencyKey(bill.id, bill.due_date)},
+          ${nowIso}::timestamptz
+        )
+        ON CONFLICT (bill_id, due_date) DO NOTHING
+        RETURNING id, idempotency_key
+      `;
+      if (claimed[0]?.id == null) {
+        result.skippedAlreadySent++;
+        continue;
+      }
+      sendId = Number(claimed[0].id);
+      idempotencyKey = String(claimed[0].idempotency_key);
+    }
+
+    // The key is deterministic, so the computed value is the stored one. This
+    // is only a guard: a row must always carry the key it was claimed with.
+    if (!idempotencyKey) idempotencyKey = reminderIdempotencyKey(bill.id, bill.due_date);
 
     const { subject, text } = buildReminderEmail({
       vendor: bill.vendor,
@@ -272,25 +393,57 @@ export async function runBillReminders(
       leadDays: bill.leadDays,
     });
 
+    let messageId: string;
     try {
-      const message = await sender.send({ to: bill.email as string, subject, text });
-      // 3. Only the provider's acceptance makes a reminder 'sent'.
+      // 2. The stored key goes to the provider unchanged on every attempt.
+      const message = await sender.send(
+        { to: bill.email as string, subject, text },
+        { idempotencyKey },
+      );
+      messageId = message.id;
+    } catch (error) {
+      // 4. The provider rejected it, or the network failed. Keep the row: it
+      // holds the idempotency key the next run needs, and it is the trace that
+      // says this reminder could not be sent. Only the status/code is stored.
+      result.failed++;
+      result.flagged.push(bill.id);
+      try {
+        await query`
+          UPDATE bill_reminder_sends
+             SET status = 'failed',
+                 attempts = attempts + 1,
+                 last_error = ${describeFailure(error)},
+                 last_attempt_at = ${nowIso}::timestamptz
+           WHERE id = ${sendId}
+             AND status = 'pending'
+        `;
+      } catch {
+        // Recording the failure failed too. The row stays 'pending', which the
+        // next run still retries with the same key — never a second email.
+      }
+      continue;
+    }
+
+    // 3. Only the provider's acceptance makes a reminder 'sent'.
+    try {
       await query`
         UPDATE bill_reminder_sends
-           SET status = 'sent', provider_message_id = ${message.id}, sent_at = NOW()
+           SET status = 'sent',
+               provider_message_id = ${messageId},
+               sent_at = NOW(),
+               last_error = NULL,
+               last_attempt_at = ${nowIso}::timestamptz
          WHERE id = ${sendId}
            AND status = 'pending'
       `;
       result.sent++;
     } catch {
-      // 4. Failure releases the claim so the next run retries. The row is never
-      // left behind as 'sent' — a failed send must never look delivered.
-      await query`
-        DELETE FROM bill_reminder_sends
-         WHERE id = ${sendId}
-           AND status = 'pending'
-      `;
+      // The provider accepted the email but the result could not be written.
+      // Leave the row 'pending' — it did not fail, it is just unrecorded — and
+      // flag it. The next run retries with the same stored key, which the
+      // provider recognises, so no second email is sent.
       result.failed++;
+      result.flagged.push(bill.id);
     }
   }
 
