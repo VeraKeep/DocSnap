@@ -47,8 +47,8 @@ function SignInRequired() {
       <h2 className="mt-5 text-xl font-semibold">Sign in to track your bills</h2>
       <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-gray-400">
         Your bills are private to your DocSnap account. After signing in you'll
-        see what you owe and when — due dates, amounts, vendors, and reminders
-        in one place.
+        see what you owe and when — due dates, amounts, vendors, and reminder
+        timing in one place.
       </p>
       <SignInButton mode="modal">
         <button type="button" className="mt-6 inline-flex rounded-full bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500">
