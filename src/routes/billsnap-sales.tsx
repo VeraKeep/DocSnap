@@ -35,7 +35,7 @@ const CONFIG: ModuleSalesConfig = {
   features: [
     "Capture vendor, due date, amount due, billing period, category, and payment status.",
     "Track Upcoming, Due Soon, Overdue, Paid, and Archived bills.",
-    "Record whether autopay was detected and choose a reminder lead for due dates.",
+    "Record whether autopay was detected and save a reminder lead for due dates — saved with the bill, not emailed yet.",
     "Keep account references masked in the interface while retaining the bill record.",
     "Build a structured bill history alongside your other DocSnap records.",
   ],
