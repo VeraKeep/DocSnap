@@ -64,6 +64,13 @@ export function BillDetailModal({
     bill.minimum_payment == null ? "" : String(bill.minimum_payment),
   );
   const [billingPeriod, setBillingPeriod] = useState(bill.billing_period ?? "");
+  // The reminder lead shown in the panel. The `bill` prop is the record the
+  // library captured when the modal opened, so it does not change when a save
+  // lands; keeping the lead in local state lets the panel show the saved value
+  // straight away instead of waiting for the modal to be reopened.
+  const [reminderLeadDays, setReminderLeadDays] = useState<number | null>(
+    bill.reminder_lead_days ?? null,
+  );
 
   useEffect(() => {
     setEditing(false);
@@ -80,6 +87,7 @@ export function BillDetailModal({
       bill.minimum_payment == null ? "" : String(bill.minimum_payment),
     );
     setBillingPeriod(bill.billing_period ?? "");
+    setReminderLeadDays(bill.reminder_lead_days ?? null);
   }, [bill]);
 
   const signal = detectChange(bill, all);
@@ -143,7 +151,14 @@ export function BillDetailModal({
     setBusy(true);
     setError("");
     try {
-      await setReminder({ data: { id: bill.id, leadDays } });
+      const saved = await setReminder({ data: { id: bill.id, leadDays } });
+      // Take the lead the server recorded so the panel below reflects the save
+      // without the modal being closed and reopened.
+      setReminderLeadDays(
+        typeof saved?.reminder_lead_days === "number"
+          ? saved.reminder_lead_days
+          : leadDays,
+      );
       setNotice(
         leadDays === 0
           ? "Reminder timing saved for the due date. Email reminders are not sending yet."
@@ -304,11 +319,11 @@ export function BillDetailModal({
           <div className="mt-5 rounded-2xl border border-gray-800 bg-gray-900/60 p-4">
             <p className="text-sm font-semibold">Reminder</p>
             <p className="mt-1 text-xs text-gray-500">
-              {bill.reminder_lead_days == null
+              {reminderLeadDays == null
                 ? "No reminder set."
-                : bill.reminder_lead_days === 0
+                : reminderLeadDays === 0
                   ? "Set for the due date."
-                  : `Set for ${bill.reminder_lead_days} day${bill.reminder_lead_days === 1 ? "" : "s"} before the due date.`}
+                  : `Set for ${reminderLeadDays} day${reminderLeadDays === 1 ? "" : "s"} before the due date.`}
             </p>
             {/* Honest until the daily sender ships: the lead is stored, nothing is emailed. */}
             <p className="mt-1 text-xs text-amber-400/80">
@@ -322,7 +337,7 @@ export function BillDetailModal({
                   disabled={busy}
                   onClick={() => void saveReminder(d)}
                   className={`rounded-full px-3 py-1.5 text-xs font-semibold transition disabled:opacity-45 ${
-                    bill.reminder_lead_days === d
+                    reminderLeadDays === d
                       ? "bg-indigo-600 text-white"
                       : "border border-gray-700 text-gray-300 hover:border-indigo-500"
                   }`}
