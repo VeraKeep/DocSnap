@@ -52,6 +52,18 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS addon_contractsnap BOOLEAN NOT NULL D
 ALTER TABLE users ADD COLUMN IF NOT EXISTS meeting_subscription_status TEXT DEFAULT 'free';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS addon_billsnap BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS addon_booksnap BOOLEAN NOT NULL DEFAULT false;
+-- BillSnap reminder email opt-in (owner decision, 2026-12-10). NULL = not opted
+-- in, and the reminder run sends nothing for that user. Setting a reminder lead,
+-- editing a bill, or having an email on file is NOT consent: only a timestamp
+-- written here is, and nothing (signup, migration, existing bill) fills it in.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS reminders_email_opt_in_at TIMESTAMPTZ;
+-- BillSnap reminder email opt-out (owner decision, 2026-12-10). A deliberate
+-- "no" is recorded here so it is distinguishable from "never asked": opt-out
+-- clears reminders_email_opt_in_at and stamps this column, and turning email
+-- back on clears it again. The reminder run reads consent from
+-- reminders_email_opt_in_at only and never writes either column, so it cannot
+-- re-enable a user who opted out.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS reminders_email_opt_out_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS webhook_events (
   id SERIAL PRIMARY KEY,
@@ -587,3 +599,72 @@ CREATE TABLE IF NOT EXISTS cloud_documents (
 -- semantics where new documents are unshifted to the front).
 CREATE INDEX IF NOT EXISTS idx_cloud_documents_clerk_user_id_date
   ON cloud_documents (clerk_user_id, date DESC);
+
+-- BillSnap reminder sends — the record that makes a duplicate reminder
+-- structurally impossible, not merely unlikely.
+--
+-- The daily reminder job reserves a row here with
+--   INSERT … ON CONFLICT (bill_id, due_date) DO NOTHING RETURNING id
+-- BEFORE it calls the email provider. Only the run that gets a row back may
+-- send. Every other run — a re-run later the same day, an overlapping cron
+-- invocation, a retried request — gets no row and sends nothing. The
+-- UNIQUE (bill_id, due_date) constraint is what enforces this, so the
+-- guarantee lives in the database rather than in the job's control flow.
+--
+-- status: 'pending' while the send is in flight, 'sent' once the provider
+-- accepted it, 'failed' when the attempt did not land. A failed row is KEPT —
+-- deleting it would throw away the idempotency key the retry depends on and
+-- leave no trace that a reminder could not be sent. The next day's run picks a
+-- 'failed' (or stale 'pending') row up again while the bill is still due.
+-- due_date is the bill's due date (bills.due_date is TEXT 'YYYY-MM-DD'), so
+-- one reminder is sent per bill per due date — a bill that is paid and then
+-- re-dated is a new reminder, the same due date never is.
+--
+-- idempotency_key is fixed at claim time to 'billsnap:<bill_id>:<due_date>' and
+-- sent to the provider as the Idempotency-Key header. It is written once and
+-- never re-minted: that is what stops a second email when the provider accepted
+-- the first one and the job died before it could record the result.
+-- last_error holds the provider status/code only — never a recipient, never a
+-- message body.
+CREATE TABLE IF NOT EXISTS bill_reminder_sends (
+  id SERIAL PRIMARY KEY,
+  bill_id INTEGER NOT NULL REFERENCES bills (id) ON DELETE CASCADE,
+  due_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  idempotency_key TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_attempt_at TIMESTAMPTZ,
+  first_attempt_at TIMESTAMPTZ,
+  provider_message_id TEXT,
+  sent_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT bill_reminder_sends_bill_due_date_key UNIQUE (bill_id, due_date)
+);
+-- Safe upgrade for databases created before retry support (CREATE TABLE IF NOT
+-- EXISTS does not alter an existing table). The key is derived from the row's
+-- own bill_id and due_date, so backfilling it is deterministic and matches what
+-- the job would have written.
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+UPDATE bill_reminder_sends
+   SET idempotency_key = 'billsnap:' || bill_id || ':' || due_date
+ WHERE idempotency_key IS NULL;
+ALTER TABLE bill_reminder_sends ALTER COLUMN idempotency_key SET NOT NULL;
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+-- first_attempt_at is when the first send for this (bill, due date) was made.
+-- It is what tells the run which side of the provider's 24-hour idempotency
+-- window it is on: inside it a retry is deduplicated by the provider, outside
+-- it a retry could deliver a second email. Backfilled from last_attempt_at for
+-- rows written before the column existed — the closest fact we have.
+ALTER TABLE bill_reminder_sends ADD COLUMN IF NOT EXISTS first_attempt_at TIMESTAMPTZ;
+UPDATE bill_reminder_sends
+   SET first_attempt_at = last_attempt_at
+ WHERE first_attempt_at IS NULL
+   AND last_attempt_at IS NOT NULL;
+-- The job's only read of this table is the ON CONFLICT probe above, which the
+-- unique constraint already serves. This index is for operators inspecting
+-- what has been sent, newest first.
+CREATE INDEX IF NOT EXISTS idx_bill_reminder_sends_created_at
+  ON bill_reminder_sends (created_at DESC);

@@ -27,6 +27,7 @@ import {
   rotateBillSnapEmailIn,
   disableBillSnapEmailIn,
 } from "./inboundAddress";
+import { getReminderPreference, setReminderEmailEnabled } from "./reminderPreferences";
 import {
   type AutopayStatus,
   type Bill,
@@ -578,4 +579,37 @@ export const disableBillSnapEmailInFn = createServerFn({ method: "POST" })
     const userId = await requireServerFunctionUser();
     await requireBillSnapAddon(userId);
     return disableBillSnapEmailIn(userId);
+  });
+
+/**
+ * The owner's reminder-email state: on or off, and when the "off" was a
+ * deliberate opt-out rather than a never-asked. Reads only.
+ */
+export const getBillSnapReminderEmailFn = createServerFn({ method: "GET" })
+  .validator(() => ({ ok: true }))
+  .handler(async () => {
+    const userId = await requireServerFunctionUser();
+    await requireBillSnapAddon(userId);
+    return getReminderPreference(userId);
+  });
+
+/**
+ * Turn reminder email on (`enabled: true`) or off (`enabled: false`).
+ *
+ * Both directions are explicit and only ever happen because the owner asked:
+ * no signup, migration, saved lead or reminder run writes these columns. Off is
+ * recorded, so it stays distinguishable from "never asked".
+ */
+export const setBillSnapReminderEmailFn = createServerFn({ method: "POST" })
+  .validator((data: unknown) => {
+    const enabled = (data as { enabled?: unknown } | null)?.enabled;
+    if (typeof enabled !== "boolean") {
+      throw new Error("Reminder email must be turned explicitly on or off.");
+    }
+    return { enabled };
+  })
+  .handler(async ({ data }) => {
+    const userId = await requireServerFunctionUser();
+    await requireBillSnapAddon(userId);
+    return setReminderEmailEnabled(userId, data.enabled);
   });

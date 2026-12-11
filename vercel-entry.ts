@@ -18,6 +18,11 @@ import handler from "./dist/server/server.js";
 // mounted here (below) to make real checkout purchases auto-grant entitlements
 // in production. Everything else still falls through to the SSR handler.
 import { POST as stripePOST } from "./src/routes/api/-stripe-webhook";
+// BillSnap daily reminders — the cron endpoint (bearer-gated by CRON_SECRET).
+import {
+  GET as billsnapReminderGET,
+  POST as billsnapReminderPOST,
+} from "./src/routes/api/-billsnap-reminder-run";
 // BillSnap email ingestion — machine endpoint (secret-gated). Mounted here the
 // same way as the Stripe webhook: config.json routes every path to this one
 // function, so the ingest path must be intercepted inside this entry to reach
@@ -132,6 +137,9 @@ export default async function vercelHandler(
     const isBillSnapInbound =
       pathname === "/api/billsnap-email-inbound" &&
       (req.method === "POST" || req.method === "GET");
+    const isBillSnapReminder =
+      pathname === "/api/billsnap-reminder-run" &&
+      (req.method === "POST" || req.method === "GET");
 
     if (isStripeWebhook) {
       await streamResponse(res, await stripePOST(webRequest));
@@ -143,6 +151,14 @@ export default async function vercelHandler(
           ? await billsnapIngestGET()
           : await billsnapIngestPOST(webRequest);
       await streamResponse(res, ingestRes);
+      return;
+    }
+    if (isBillSnapReminder) {
+      const reminderRes =
+        req.method === "POST"
+          ? await billsnapReminderPOST(webRequest)
+          : await billsnapReminderGET(webRequest);
+      await streamResponse(res, reminderRes);
       return;
     }
     if (isBillSnapInbound) {

@@ -56,8 +56,19 @@ bun build vercel-entry.ts --target node \
 cat > .vercel/output/functions/render.func/.vc-config.json <<'JSON'
 { "runtime": "nodejs22.x", "handler": "index.mjs", "launcherType": "Nodejs", "supportsResponseStreaming": true }
 JSON
+# Cron: the BillSnap reminder run, once a day at 14:00 UTC.
+# This repo deploys with `vercel deploy --prebuilt` (Build Output API), where
+# Vercel reads `.vercel/output/config.json` — a root vercel.json is not part of
+# that path, so the schedule is declared here, in the mechanism this repo
+# already uses, rather than adding a second deployment path. The endpoint
+# (/api/billsnap-reminder-run) is bearer-gated by CRON_SECRET, which Vercel
+# sends automatically for cron invocations; with CRON_SECRET unset it 401s.
 cat > .vercel/output/config.json <<'JSON'
-{ "version": 3, "routes": [ { "handle": "filesystem" }, { "src": "/(.*)", "dest": "/render" } ] }
+{
+  "version": 3,
+  "routes": [ { "handle": "filesystem" }, { "src": "/(.*)", "dest": "/render" } ],
+  "crons": [ { "path": "/api/billsnap-reminder-run", "schedule": "0 14 * * *" } ]
+}
 JSON
 
 echo "done -> .vercel/output ready for: bunx vercel deploy --prebuilt"

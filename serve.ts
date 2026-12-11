@@ -22,6 +22,10 @@ import {
   POST as billsnapInboundPOST,
   GET as billsnapInboundGET,
 } from "./src/routes/api/-billsnap-email-inbound";
+import {
+  POST as billsnapReminderPOST,
+  GET as billsnapReminderGET,
+} from "./src/routes/api/-billsnap-reminder-run";
 import { GET as uploadGET, POST as uploadPOST } from "./src/routes/api/-uploadthing";
 import {
   POST as sharePOST,
@@ -64,6 +68,11 @@ for (let attempt = 1; ; attempt++) {
         if (pathname === "/api/billsnap-email-inbound") {
           if (req.method === "POST") return billsnapInboundPOST(req);
           if (req.method === "GET") return billsnapInboundGET();
+        }
+        // BillSnap daily reminders — the Vercel cron endpoint (bearer-gated).
+        if (pathname === "/api/billsnap-reminder-run") {
+          if (req.method === "POST") return billsnapReminderPOST(req);
+          if (req.method === "GET") return billsnapReminderGET(req);
         }
         if (pathname === "/api/uploadthing") {
           if (req.method === "GET") return uploadGET(req);
