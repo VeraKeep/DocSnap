@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { SignInButton, useUser } from "@clerk/react";
 import { uploadPDFBlob } from "~/cloudSync";
 import { MODULE_CHECKOUT_URLS } from "~/moduleCheckout";
 import { createBook, deleteBook, getBooksEntitlement, listBooks } from "../server";

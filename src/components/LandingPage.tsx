@@ -1,6 +1,6 @@
 import type { Ref } from "react";
 import { Link } from "@tanstack/react-router";
-import { SignInButton, SignUpButton, UserButton } from "@clerk/tanstack-start";
+import { SignInButton, SignUpButton, UserButton } from "@clerk/react";
 import { trackEvent } from "../analytics";
 import { MODULES } from "../modules";
 import { MeetingSnapTiers } from "./MeetingSnapTiers";

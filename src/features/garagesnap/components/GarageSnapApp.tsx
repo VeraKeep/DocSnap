@@ -11,7 +11,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { SignInButton, useUser } from "@clerk/react";
 import {
   createGarageItem,
   createLinkedHomeObjectFromGarage,

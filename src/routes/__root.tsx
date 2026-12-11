@@ -4,7 +4,7 @@ import {
   Scripts,
   createRootRoute,
 } from "@tanstack/react-router";
-import { ClerkProvider } from "@clerk/tanstack-start";
+import { ClerkProvider } from "@clerk/tanstack-react-start";
 import { useEffect, type ReactNode } from "react";
 
 import { RouteErrorBoundary } from "~/components/RouteErrorBoundary";

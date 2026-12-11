@@ -16,7 +16,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useSearch } from "@tanstack/react-router";
-import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { SignInButton, useUser } from "@clerk/react";
 import { MODULE_CHECKOUT_URLS } from "~/moduleCheckout";
 import {
   completeSchedule,

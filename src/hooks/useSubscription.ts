@@ -9,7 +9,7 @@
  */
 
 import { useMemo, useEffect, useState } from "react";
-import { useUser } from "@clerk/tanstack-start";
+import { useUser } from "@clerk/react";
 import { getPortalUrl, getSubscription, syncUser } from "../subscription";
 import type { Tier } from "../subscription";
 

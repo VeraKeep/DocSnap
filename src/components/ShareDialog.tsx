@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useUser } from "@clerk/tanstack-start";
+import { useUser } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
 import type { CloudDocument } from "../cloudTypes";
 

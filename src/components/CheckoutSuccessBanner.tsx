@@ -29,7 +29,7 @@
  */
 
 import { Link, useLocation } from "@tanstack/react-router";
-import { useUser } from "@clerk/tanstack-start";
+import { useUser } from "@clerk/react";
 import { useEffect, useState } from "react";
 import {
   getUserEntitlementSummary,

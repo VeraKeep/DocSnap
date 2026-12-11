@@ -50,7 +50,7 @@ export default defineConfig({
           ) {
             return "vendor-react";
           }
-          // Clerk's TanStack adapter (@clerk/tanstack-start) imports from
+          // Clerk's TanStack adapter (@clerk/tanstack-react-start) imports from
           // @tanstack/react-start and vice versa, so a separate vendor-clerk
           // chunk always forms an import cycle with vendor-router. Circular
           // chunks made vendor-router's module-scope React patching run while

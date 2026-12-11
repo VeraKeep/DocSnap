@@ -18,6 +18,7 @@ import handler from "./dist/server/server.js";
 // mounted here (below) to make real checkout purchases auto-grant entitlements
 // in production. Everything else still falls through to the SSR handler.
 import { POST as stripePOST } from "./src/routes/api/-stripe-webhook";
+import { GET as qaMarkerGET } from "./src/routes/api/-qa-marker";
 // BillSnap email ingestion — machine endpoint (secret-gated). Mounted here the
 // same way as the Stripe webhook: config.json routes every path to this one
 // function, so the ingest path must be intercepted inside this entry to reach
@@ -132,6 +133,19 @@ export default async function vercelHandler(
     const isBillSnapInbound =
       pathname === "/api/billsnap-email-inbound" &&
       (req.method === "POST" || req.method === "GET");
+
+    // Temporary diagnostic: never call the database outside a Vercel Preview.
+    // In Preview the handler still requires its dedicated QA bearer token.
+    if (pathname === "/api/qa-marker") {
+      if (process.env.VERCEL_ENV !== "preview" || req.method !== "GET") {
+        res.statusCode = 404;
+        res.setHeader("cache-control", "no-store");
+        res.end();
+        return;
+      }
+      await streamResponse(res, await qaMarkerGET(webRequest));
+      return;
+    }
 
     if (isStripeWebhook) {
       await streamResponse(res, await stripePOST(webRequest));

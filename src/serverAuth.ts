@@ -7,26 +7,35 @@
  * client-supplied id can be forged by any attacker who knows/guesses another
  * user's id, letting them read, delete, or modify that user's documents.
  *
- * `getAuth(request)` verifies the Clerk session (JWT + secret key) and
- * returns the authenticated user's id, or null when the caller is not signed
- * in.
+ * `auth()` verifies the Clerk session (JWT + secret key) and returns the
+ * authenticated user's id, or null when the caller is not signed in.
+ *
+ * Clerk Core 3 (the `@clerk/tanstack-react-start` package) removed the
+ * `getAuth(request)` primitive this file used before. `auth()` takes no
+ * request: it resolves the session from the TanStack Start request context
+ * that `clerkMiddleware()` populates, so it is still Clerk — not the caller —
+ * that decides the identity. This app registers no `clerkMiddleware()`, so
+ * this path fails closed with Clerk's "clerkMiddleware not configured" error
+ * rather than returning an identity; that matches the previous behaviour,
+ * where `getAuth(request)` needed a vinxi event context this app never
+ * establishes (see the note in src/lib/server-auth.ts).
  */
-import { getAuth } from "@clerk/tanstack-start/server";
-import { getRequest } from "@tanstack/react-start/server";
+import { auth } from "@clerk/tanstack-react-start/server";
 
 /**
  * Returns the verified Clerk user id for the current request, or null when
  * the caller is not authenticated.
  *
- * Inside a `createServerFn` handler, call with no argument — the current
- * request is fetched from the TanStack Start request context. In a plain
- * route handler (e.g. the `/api/share/*` handlers in serve.ts), pass the
- * incoming `Request` explicitly.
+ * Call with no argument inside a `createServerFn` handler. A plain route
+ * handler (e.g. the `/api/share/*` handlers in serve.ts) may still pass its
+ * incoming `Request` for call-site compatibility, but Core 3 resolves the
+ * session from the request context, not from that argument — it is never used
+ * to determine the identity.
  */
 export async function getVerifiedUserId(
   req?: Request,
 ): Promise<string | null> {
-  const request = req ?? getRequest();
-  const auth = await getAuth(request);
-  return auth.userId ?? null;
+  void req;
+  const session = await auth();
+  return session.userId ?? null;
 }

@@ -18,7 +18,7 @@
  *   UI shows the honest manual-label state.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAuth, useUser } from "@clerk/tanstack-start";
+import { useAuth, useUser } from "@clerk/react";
 import { uploadAssetImage } from "../cloudSync";
 import {
   isAssetCloudConfigured,

@@ -1,4 +1,4 @@
-import { useUser } from "@clerk/tanstack-start";
+import { useUser } from "@clerk/react";
 import type { ReactNode } from "react";
 
 /**

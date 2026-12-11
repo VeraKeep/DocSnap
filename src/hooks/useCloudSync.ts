@@ -5,7 +5,7 @@ function withDuplicateCounts(docs: CloudDocument[]): CloudDocument[] {
   for (const doc of docs) if (doc.contentHash) counts.set(doc.contentHash, (counts.get(doc.contentHash) || 0) + 1);
   return docs.map((doc) => ({ ...doc, duplicateCount: doc.contentHash ? Math.max(0, (counts.get(doc.contentHash) || 1) - 1) : 0 }));
 }
-import { useAuth, useUser } from "@clerk/tanstack-start";
+import { useAuth, useUser } from "@clerk/react";
 import { uploadPDFBlob } from "../cloudSync";
 import {
   isCloudConfigured,

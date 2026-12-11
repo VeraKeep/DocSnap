@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { SignInButton, useUser } from "@clerk/tanstack-start";
+import { SignInButton, useUser } from "@clerk/react";
 import {
   getReceipt,
   getReceiptsEntitlement,

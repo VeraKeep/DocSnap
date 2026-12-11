@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useClerk, useUser } from "@clerk/tanstack-start";
+import { useClerk, useUser } from "@clerk/react";
 import { useCloudSync } from "../hooks/useCloudSync";
 import { useSubscription } from "../hooks/useSubscription";
 import { CheckoutSuccessBanner } from "~/components/CheckoutSuccessBanner";
