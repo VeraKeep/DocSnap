@@ -146,8 +146,8 @@ export function BillDetailModal({
       await setReminder({ data: { id: bill.id, leadDays } });
       setNotice(
         leadDays === 0
-          ? "Reminder set for the due date."
-          : `Reminder set ${leadDays} day${leadDays === 1 ? "" : "s"} before the due date.`,
+          ? "Reminder timing saved for the due date. Email reminders are not sending yet."
+          : `Reminder timing saved ${leadDays} day${leadDays === 1 ? "" : "s"} before the due date. Email reminders are not sending yet.`,
       );
       onChanged();
     } catch (e) {
@@ -307,8 +307,12 @@ export function BillDetailModal({
               {bill.reminder_lead_days == null
                 ? "No reminder set."
                 : bill.reminder_lead_days === 0
-                  ? "Reminds you on the due date."
-                  : `Reminds you ${bill.reminder_lead_days} day${bill.reminder_lead_days === 1 ? "" : "s"} before the due date.`}
+                  ? "Set for the due date."
+                  : `Set for ${bill.reminder_lead_days} day${bill.reminder_lead_days === 1 ? "" : "s"} before the due date.`}
+            </p>
+            {/* Honest until the daily sender ships: the lead is stored, nothing is emailed. */}
+            <p className="mt-1 text-xs text-amber-400/80">
+              Saved on this bill only — email reminders are not sending yet.
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               {leadChoices.map((d) => (
